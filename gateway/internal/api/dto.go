@@ -164,3 +164,22 @@ type CSVImportTimeoutResponse struct {
 	Error string `json:"error"`
 	CSVImportResponse
 }
+
+// CredentialsRequest - тело POST /api/auth/register и /api/auth/login.
+type CredentialsRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// UserResponse - ответ 201 POST /api/auth/register.
+type UserResponse struct {
+	ID    int64  `json:"id"`
+	Email string `json:"email"`
+}
+
+// TokenResponse - ответ 200 POST /api/auth/login; ExpiresIn - срок жизни токена в секундах.
+type TokenResponse struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int64  `json:"expires_in"`
+}
