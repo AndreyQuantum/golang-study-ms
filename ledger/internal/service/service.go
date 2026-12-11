@@ -12,7 +12,7 @@ import (
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
 
-const dateLayout = "2006-01-02"
+const dateLayout = domain.DateLayout
 
 // Service - то, что видят gateway и демо. Первым параметром всегда идёт ctx.
 type Service interface {
