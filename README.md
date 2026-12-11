@@ -18,16 +18,18 @@ docker-compose.yml           стенд: db (PostgreSQL 17), redis (Redis 7) и 
 scripts/compose-smoke.sh     проверка стенда compose: образы, healthcheck, эндпоинты, graceful shutdown
 ledger/
   ledger.go                  публичная точка входа: алиасы типов, Service, New, NewInMemory, CheckValid, ErrBudgetExceeded
-  internal/domain/           сущности и валидация, Money, ошибки, интерфейсы репозиториев и TxManager, ParseBudgets, ImportSummary и лимиты импорта (import.go)
+  internal/domain/           сущности и валидация, Money, ошибки, интерфейсы репозиториев и TxManager, ParseBudgets, ImportSummary и лимиты импорта (import.go),
+                             формат и разбор CSV (csv.go)
   internal/repository/memory/  репозитории в памяти (юнит-тесты, режим без БД)
   internal/repository/pg/    репозитории PostgreSQL: только SQL, транзакция и FOR UPDATE
   internal/repository/repotest/  общий контракт-тест репозиториев для memory и pg
-  internal/service/          интерфейс Service, бизнес-логика (правило бюджета, конкурентный отчёт с heartbeat), кеш-декоратор, пакетный импорт пулом воркеров (import.go)
-  internal/app/              фабрика New(ctx) и NewInMemory(): окружение, подключение, сборка
+  internal/service/          интерфейс Service, бизнес-логика (правило бюджета, конкурентный отчёт с heartbeat и процентом от бюджета), кеш-декоратор
+                             со сбросом отчётов после записей, пакетный импорт пулом воркеров (import.go), экспорт и импорт CSV (csv.go)
+  internal/app/              фабрика New(ctx) и NewInMemory(): окружение, подключение, сборка; Migrate - встроенные миграции goose
   internal/db/               подключение к PostgreSQL (pgx), DSN из окружения, пул соединений
-  internal/cache/            Redis-клиент (go-redis v9), JSON с TTL
+  internal/cache/            Redis-клиент (go-redis v9), JSON с TTL, DeleteByPrefix (SCAN + DEL)
   internal/testdb/           хелперы интеграционных тестов (используются только из _test.go)
-  migrations/                миграции goose
+  migrations/                миграции goose (*.sql) и embed.go: они же встроены в бинарь (migrations.FS) для ledger.Migrate
   cmd/ledger/                демо-программа
   Dockerfile                 multi-stage сборка образа демо-программы (контекст сборки - корень репозитория)
 gateway/
@@ -108,7 +110,15 @@ Gateway - отдельный модуль и не может импортиро�
 
 Ledger и gateway при старте вызывают фабрику `ledger.New(ctx)`: она подключается к PostgreSQL и Redis, пишет в лог `connected to PostgreSQL (...)` и
 `connected to Redis (...)` и возвращает сервис и `closeFn` для закрытия соединений. Если подключиться не удалось, процесс завершается с понятной ошибкой.
-Миграции фабрика не запускает: схему применяют отдельно через `goose up`.
+Миграции фабрика не запускает: схему применяют отдельно через `goose up` или вызовом `ledger.Migrate(ctx)` (см. ниже).
+
+### Встроенные миграции
+
+Файлы `ledger/migrations/*.sql` встроены в бинарь через `embed` (`ledger/migrations/embed.go`, `migrations.FS`). `ledger.Migrate(ctx)` применяет их
+библиотекой goose (Provider API, диалект postgres, стандартная таблица версий `goose_db_version`) к базе из того же окружения, что и `ledger.New`
+(`DATABASE_URL` или `DB_*`). Таблица та же, что у goose CLI, поэтому вызов идемпотентен: на уже мигрированной базе он ничего не меняет и пишет в лог
+`migrations: database is up to date (version 2)`, на пустой - применяет всё (`migrations: applied 2, version 2`). Параллельные запуски сериализуются
+advisory-блокировкой PostgreSQL. `ledger.New` миграции по-прежнему не запускает; флага в демо-программе пока нет, вызов делает сам потребитель библиотеки.
 
 ## Docker
 
@@ -259,8 +269,10 @@ curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
 ```
 
 Первый запрос отчёта считается в PostgreSQL, в логе gateway появляется `cache miss report:summary:2025-09-01:2025-09-30`. Повторный запрос
-в течение 30 секунд отдаётся из Redis (`cache hit`). Кеш отчёта не сбрасывается при добавлении транзакций, поэтому отчёт может отставать
-от данных до 30 секунд. Список бюджетов кешируется под ключом `budgets:all` на 30 секунд и удаляется после каждого `SetBudget`.
+в течение 30 секунд отдаётся из Redis (`cache hit`). Кеш отчёта сбрасывается после записей: после успешного `AddTransaction`, после импорта
+(bulk и CSV), принявшего хотя бы одну транзакцию (в том числе при 504 с частичной сводкой), и после `SetBudget` удаляются все ключи `report:summary:*`
+(обход `SCAN MATCH report:summary:*` и `DEL` пачками, без блокирующего `KEYS`). Следующий запрос отчёта снова даёт `cache miss` и видит новые данные.
+Список бюджетов кешируется под ключом `budgets:all` на 30 секунд и удаляется после каждого `SetBudget`.
 Если Redis недоступен во время работы, ошибка пишется в лог, а запрос выполняется напрямую через PostgreSQL.
 
 Данные хранятся в PostgreSQL и переживают перезапуск ledger и gateway.
@@ -289,7 +301,7 @@ curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
 
 Если время вышло (`REQUEST_TIMEOUT`) или клиент отключился, ответ 504 несёт частичную сводку: `{"error":"request timeout","accepted":N,"rejected":M,"errors":[...]}`.
 Необработанные и прерванные элементы не считаются ни принятыми, ни отклонёнными, а уже принятые остаются в базе. Для больших пакетов стоит поднять `REQUEST_TIMEOUT`
-(по умолчанию 2 секунды). Кеш отчёта не сбрасывается, как и после одиночной транзакции: отчёт может отставать до 30 секунд.
+(по умолчанию 2 секунды). Если принят хотя бы один элемент (даже при 504), кеш отчёта сбрасывается, как и после одиночной транзакции.
 
 ```sh
 # бюджет 100 на food, пакет из 20 транзакций по 10 и 8 воркеров
@@ -319,12 +331,25 @@ curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
 # 200 {"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[{"category":"еда","total":450}]}
 ```
 
-Коды: 200 - отчёт; 400 - нет `from`/`to`, неверный формат даты или `from` позже `to`; 504 - время вышло или запрос отменён. Формат ответа и кеш на 30 секунд
-остались такими же, как в HW7: сохранён уже существующий контракт (список категорий с суммами и общий `total`).
+Коды: 200 - отчёт; 400 - нет `from`/`to`, неверный формат даты или `from` позже `to`; 504 - время вышло или запрос отменён.
+
+**Процент от бюджета (ledger).** `GetReportSummary` в ledger возвращает расширенный отчёт:
+
+```json
+{"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[
+  {"category":"еда","total":450,"budget":500,"percent_of_budget":90},
+  {"category":"кино","total":0,"budget":100,"percent_of_budget":0},
+  {"category":"такси","total":10}]}
+```
+
+Категории - объединение категорий с расходами за период и категорий с бюджетом, по имени по возрастанию. `budget` и `percent_of_budget` есть только у категорий
+с бюджетом (поля - указатели `*float64`, поэтому `0` не пропадает из JSON); у бюджета без расходов `total` и процент равны 0. Процент = `total / budget * 100`,
+считается в целых центах (`Money.PercentOf`) и округляется до 2 знаков, перерасход даёт больше 100. `total` - сумма расходов за период. HTTP-слой gateway
+пока переводит отчёт в свой DTO без этих полей и отдаёт прежний формат (`category`, `total`); вывод новых полей - задача gateway.
 
 Если отчёта нет в кеше, он считается конкурентно (HW9):
 
-1. Репозиторий отдаёт список категорий, по которым есть расходы за интервал (`SELECT DISTINCT category ... ORDER BY category`).
+1. Репозиторий отдаёт список категорий, по которым есть расходы за интервал (`SELECT DISTINCT category ... ORDER BY category`), и список бюджетов.
 2. Для каждой категории запускается своя горутина: она считает сумму за период (`SumByCategoryBetween`). Работа координируется через `sync.WaitGroup`.
    Каждая горутина пишет результат в свой слот заранее выделенного среза, общего `map` и мьютекса нет; после `Wait` результаты сводятся в ответ.
    Одновременно к БД идёт не больше 8 запросов (горутина берёт слот семафора до запроса), чтобы пул соединений не исчерпывался при сотнях категорий.
@@ -339,7 +364,35 @@ curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
 Суммы категорий считаются отдельными запросами, а не одним снимком: расход, добавленный во время расчёта, может попасть в одну категорию и не попасть в другую.
 Для отчёта с кешем на 30 секунд это допустимо.
 
+После расчёта категории с расходами и категории с бюджетом сводятся в один список (бюджет без расходов не требует запроса к БД).
+
 В демо `ledger/cmd/ledger` при `cache miss` отчёт считается этим же кодом, поэтому в stderr после `cache miss ...` появляется строка `report: heartbeat stopped`.
+
+### CSV (ledger)
+
+HTTP-эндпоинтов для CSV пока нет: экспорт и импорт есть на уровне сервиса ledger (`ExportTransactionsCSV`, `ImportTransactionsCSV`).
+
+- Формат: разделитель запятая, UTF-8, стандартное экранирование `encoding/csv`. Экспорт - заголовок `id,date,category,amount,description`, строки в порядке
+  `ListTransactions` (в PostgreSQL новые сверху), `date` - `YYYY-MM-DD`, `amount` с точкой и без лишних нулей (`450`, `12.5`).
+- Импорт: BOM в начале игнорируется; первая непустая строка - заголовок, колонки ищутся по имени без учёта регистра и пробелов; обязательны `date`, `category`,
+  `amount`, необязательны `description` и `id` (`id` игнорируется), лишние колонки игнорируются; пустые строки пропускаются. Не больше 1000 строк данных.
+- Ошибки файла (пустой файл, нет заголовка или обязательной колонки, повтор колонки, сломанные кавычки, больше 1000 строк) - `*ValidationError` с `Field == "file"`
+  (`csv file is empty`, `missing required column "amount"`, `too many rows: at most 1000 per file`, ...), хранилище не трогается.
+- Ошибки строк попадают в сводку `ImportSummary`, где `ImportError.Index` - номер строки файла (заголовок - строка 1, первая строка данных - 2):
+  `date must be in YYYY-MM-DD format`, `amount must be a number`, затем обычная валидация (`amount must be positive`, `category must not be empty`, ...) и отказы
+  по бюджету (`budget exceeded`). Все ошибки в одной сводке, по возрастанию строки.
+
+```csv
+date,category,amount,description
+2025-09-10,еда,450,ланч
+10.09.2025,еда,1,
+2025-09-11,еда,100,ужин
+```
+
+При бюджете 500 на «еда» строка 2 принимается, строка 3 даёт `date must be in YYYY-MM-DD format`, строка 4 - `budget exceeded`:
+сводка `Accepted: 1, Rejected: 2, Errors: [{Index: 3, ...}, {Index: 4, ...}]`.
+
+Устройство импорта и пул воркеров описаны в [ledger/README.md](ledger/README.md#csv).
 
 ### Таймауты запросов
 
@@ -436,3 +489,4 @@ LEDGER_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_te
 | 9  | конкурентный отчёт по категориям (горутины, `sync.WaitGroup`, `ctx`), heartbeat на `time.Ticker`, middleware таймаута (504), `REQUEST_TIMEOUT` |
 | 10 | worker-pool пакетного импорта: каналы jobs/results, `sync.WaitGroup`, отдельный коллектор, счётчики на `atomic`, отмена по `ctx`, `POST /api/transactions/bulk` с частичной сводкой и 504 |
 | 11 | Docker: multi-stage Dockerfile для gateway и ledger, docker-compose со стендом db + redis + gateway, healthcheck, `depends_on` с `service_healthy`, `.dockerignore`, скрипт проверки стенда |
+| итог | ledger: отчёт с бюджетом и процентом от него, экспорт и импорт CSV на уровне сервиса, сброс кеша отчётов после записей (SCAN + DEL), встроенные миграции и `ledger.Migrate` |

@@ -91,6 +91,14 @@ func (f *fakeService) ImportTransactions(ctx context.Context, txs []ledger.Trans
 	return summary, f.record(ctx)
 }
 
+func (f *fakeService) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
+	return []byte{}, f.record(ctx)
+}
+
+func (f *fakeService) ImportTransactionsCSV(ctx context.Context, _ []byte, _ int) (ledger.ImportSummary, error) {
+	return ledger.ImportSummary{Errors: []ledger.ImportError{}}, f.record(ctx)
+}
+
 func (f *fakeService) lastImport() (int, []ledger.Transaction) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

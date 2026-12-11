@@ -3,6 +3,7 @@ package ledger_test
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -149,6 +150,15 @@ func TestServiceReport(t *testing.T) {
 	_, err = svc.GetReportSummary(ctx, time.Time{}, svcDate)
 	var ve *ledger.ValidationError
 	assert.True(t, errors.As(err, &ve))
+
+	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "food", Limit: 40}))
+	got, err = svc.GetReportSummary(ctx, svcDate, svcDate)
+	require.NoError(t, err)
+	require.Len(t, got.Categories, 1)
+	require.NotNil(t, got.Categories[0].Budget)
+	require.NotNil(t, got.Categories[0].PercentOfBudget)
+	assert.Equal(t, 40.0, *got.Categories[0].Budget)
+	assert.Equal(t, 25.0, *got.Categories[0].PercentOfBudget)
 }
 
 func TestNewWithBadDatabase(t *testing.T) {
@@ -193,4 +203,47 @@ func TestServiceImport(t *testing.T) {
 	assert.True(t, errors.As(err, &ve))
 	_, err = svc.ImportTransactions(ctx, make([]ledger.Transaction, ledger.MaxImportItems+1), 1)
 	assert.True(t, errors.As(err, &ve))
+}
+
+func TestServiceCSV(t *testing.T) {
+	ctx := context.Background()
+	svc := ledger.NewInMemory()
+	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 15}))
+
+	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n01.10.2026,такси,1,\n"
+	summary, err := svc.ImportTransactionsCSV(ctx, []byte(data), ledger.DefaultImportWorkers)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Accepted)
+	assert.Equal(t, 2, summary.Rejected)
+	require.Len(t, summary.Errors, 2)
+	assert.Equal(t, 3, summary.Errors[0].Index)
+	assert.True(t, errors.Is(summary.Errors[0], ledger.ErrBudgetExceeded))
+	assert.Equal(t, 4, summary.Errors[1].Index)
+	assert.EqualError(t, summary.Errors[1].Err, "date must be in YYYY-MM-DD format")
+
+	out, err := svc.ExportTransactionsCSV(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "id,date,category,amount,description\n1,2026-10-01,еда,10,ланч\n", string(out))
+
+	_, err = svc.ImportTransactionsCSV(ctx, []byte("date,amount\n"), 1)
+	var ve *ledger.ValidationError
+	require.True(t, errors.As(err, &ve))
+	assert.Equal(t, "file", ve.Field)
+}
+
+func TestMigrateWithBadDatabase(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:y@127.0.0.1:1/z?sslmode=disable")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	assert.Error(t, ledger.Migrate(ctx))
+}
+
+func TestMigrateIsIdempotent(t *testing.T) {
+	dsn := os.Getenv("LEDGER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("LEDGER_TEST_DATABASE_URL is not set")
+	}
+	t.Setenv("DATABASE_URL", dsn)
+	require.NoError(t, ledger.Migrate(context.Background()), "база уже мигрирована: повторный Migrate без ошибок")
+	require.NoError(t, ledger.Migrate(context.Background()))
 }

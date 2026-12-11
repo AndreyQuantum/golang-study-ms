@@ -79,8 +79,10 @@ func TestDependencyDirection(t *testing.T) {
 		"database/sql",
 		"github.com/jackc/pgx",
 		"github.com/redis/go-redis",
+		"github.com/pressly/goose",
 		module + "/internal/db",
 		module + "/internal/cache",
+		module + "/migrations",
 	}
 	repos := []string{module + "/internal/repository/memory", module + "/internal/repository/pg"}
 
@@ -112,8 +114,21 @@ func TestDependencyDirection(t *testing.T) {
 		requireNoImports(t, pkgs, "", append(append([]string{}, infra...), repos...)...)
 	})
 
+	t.Run("migrations embed only sql files", func(t *testing.T) {
+		imports, ok := pkgs["/migrations"]
+		require.True(t, ok, "пакет migrations со встроенными миграциями не найден")
+		for _, imp := range imports {
+			if imp != "embed" {
+				t.Errorf("migrations импортирует %q: пакет только встраивает *.sql", imp)
+			}
+		}
+	})
+
 	t.Run("only app wires infrastructure", func(t *testing.T) {
-		wired := []string{module + "/internal/repository/pg", module + "/internal/db", module + "/internal/cache"}
+		wired := []string{
+			module + "/internal/repository/pg", module + "/internal/db", module + "/internal/cache",
+			module + "/migrations", "github.com/pressly/goose",
+		}
 		for pkg, imports := range pkgs {
 			if pkg == "/internal/app" || pkg == "/internal/testdb" {
 				continue // testdb импортирует internal/db и используется только из _test.go

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -81,6 +82,49 @@ func (c *Cache) Delete(ctx context.Context, keys ...string) error {
 		return fmt.Errorf("redis del: %w", err)
 	}
 	return nil
+}
+
+// scanBatch - подсказка COUNT для SCAN: сколько ключей Redis просматривает за один шаг (и максимум, удаляемый одним DEL
+// в обычном случае). Небольшие шаги не блокируют Redis надолго, в отличие от KEYS.
+const scanBatch = 100
+
+// DeleteByPrefix удаляет все ключи, начинающиеся с prefix: SCAN с MATCH prefix* по курсору и DEL найденных ключей
+// после каждого шага. Спецсимволы glob в prefix (*, ?, [, ], \) экранируются и сравниваются буквально.
+// Пустой prefix - ошибка, чтобы случайно не очистить всю базу. Ключи, созданные во время обхода, могут остаться.
+func (c *Cache) DeleteByPrefix(ctx context.Context, prefix string) error {
+	if prefix == "" {
+		return errors.New("redis delete by prefix: empty prefix")
+	}
+	pattern := escapeGlob(prefix) + "*"
+	var cursor uint64
+	for {
+		keys, next, err := c.client.Scan(ctx, cursor, pattern, scanBatch).Result()
+		if err != nil {
+			return fmt.Errorf("redis scan %s: %w", pattern, err)
+		}
+		if len(keys) > 0 {
+			if err := c.client.Del(ctx, keys...).Err(); err != nil {
+				return fmt.Errorf("redis del %s: %w", pattern, err)
+			}
+		}
+		if next == 0 {
+			return nil
+		}
+		cursor = next
+	}
+}
+
+// escapeGlob экранирует символы шаблона Redis MATCH.
+func escapeGlob(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '*', '?', '[', ']', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func (c *Cache) Close() error {

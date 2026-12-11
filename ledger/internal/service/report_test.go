@@ -431,3 +431,157 @@ func TestReportOptionsIgnoreInvalidValues(t *testing.T) {
 	assert.Equal(t, defaultMaxWorkers, svc.maxWorkers)
 	assert.NotNil(t, svc.logf)
 }
+
+func fptr(v float64) *float64 { return &v }
+
+func TestReportWithBudgets(t *testing.T) {
+	type expense struct {
+		amount   float64
+		category string
+		date     time.Time
+	}
+	tests := []struct {
+		name      string
+		budgets   []domain.Budget
+		expenses  []expense
+		wantTotal float64
+		want      []domain.CategoryTotal
+	}{
+		{
+			name:      "no budgets - as before",
+			expenses:  []expense{{450, "еда", day(10, 2)}, {10, "такси", day(10, 3)}},
+			wantTotal: 460,
+			want: []domain.CategoryTotal{
+				{Category: "еда", Total: 450},
+				{Category: "такси", Total: 10},
+			},
+		},
+		{
+			name:      "budget with expenses and category without budget",
+			budgets:   []domain.Budget{{Category: "еда", Limit: 500}},
+			expenses:  []expense{{450, "еда", day(10, 2)}, {10, "такси", day(10, 3)}},
+			wantTotal: 460,
+			want: []domain.CategoryTotal{
+				{Category: "еда", Total: 450, Budget: fptr(500), PercentOfBudget: fptr(90)},
+				{Category: "такси", Total: 10},
+			},
+		},
+		{
+			name:      "budget without expenses gets zero total and zero percent",
+			budgets:   []domain.Budget{{Category: "кино", Limit: 100}, {Category: "еда", Limit: 500}},
+			expenses:  []expense{{450, "еда", day(10, 2)}},
+			wantTotal: 450,
+			want: []domain.CategoryTotal{
+				{Category: "еда", Total: 450, Budget: fptr(500), PercentOfBudget: fptr(90)},
+				{Category: "кино", Total: 0, Budget: fptr(100), PercentOfBudget: fptr(0)},
+			},
+		},
+		{
+			name:      "expenses outside the period do not count",
+			budgets:   []domain.Budget{{Category: "еда", Limit: 500}},
+			expenses:  []expense{{100, "еда", day(9, 30)}, {50, "еда", day(11, 1)}, {25, "еда", day(10, 31)}},
+			wantTotal: 25,
+			want: []domain.CategoryTotal{
+				{Category: "еда", Total: 25, Budget: fptr(500), PercentOfBudget: fptr(5)},
+			},
+		},
+		{
+			name:      "only budgets, no expenses",
+			budgets:   []domain.Budget{{Category: "b", Limit: 1}, {Category: "a", Limit: 2}},
+			wantTotal: 0,
+			want: []domain.CategoryTotal{
+				{Category: "a", Total: 0, Budget: fptr(2), PercentOfBudget: fptr(0)},
+				{Category: "b", Total: 0, Budget: fptr(1), PercentOfBudget: fptr(0)},
+			},
+		},
+		{
+			name:      "percent rounds to two digits",
+			budgets:   []domain.Budget{{Category: "a", Limit: 3}, {Category: "b", Limit: 0.3}},
+			expenses:  []expense{{1, "a", day(10, 1)}, {0.1, "b", day(10, 1)}, {0.2, "b", day(10, 2)}},
+			wantTotal: 1.3,
+			want: []domain.CategoryTotal{
+				{Category: "a", Total: 1, Budget: fptr(3), PercentOfBudget: fptr(33.33)},
+				{Category: "b", Total: 0.3, Budget: fptr(0.3), PercentOfBudget: fptr(100)},
+			},
+		},
+		{
+			name:      "sorted by category across expenses and budgets",
+			budgets:   []domain.Budget{{Category: "m", Limit: 10}, {Category: "z", Limit: 10}},
+			expenses:  []expense{{1, "x", day(10, 1)}, {2, "a", day(10, 1)}},
+			wantTotal: 3,
+			want: []domain.CategoryTotal{
+				{Category: "a", Total: 2},
+				{Category: "m", Total: 0, Budget: fptr(10), PercentOfBudget: fptr(0)},
+				{Category: "x", Total: 1},
+				{Category: "z", Total: 0, Budget: fptr(10), PercentOfBudget: fptr(0)},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := memory.New()
+			repos := st.Repos()
+			ctx := context.Background()
+			// расходы пишутся мимо правила бюджета: отчёт должен показывать и перерасход
+			for _, e := range tt.expenses {
+				_, err := repos.Expenses.Add(ctx, domain.Transaction{Amount: e.amount, Category: e.category, Date: e.date})
+				require.NoError(t, err)
+			}
+			svc := New(repos, st, WithLogf(func(string, ...any) {}))
+			for _, b := range tt.budgets {
+				require.NoError(t, svc.SetBudget(ctx, b))
+			}
+
+			got, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 31))
+			require.NoError(t, err)
+			assert.Equal(t, domain.ReportSummary{From: "2026-10-01", To: "2026-10-31", Total: tt.wantTotal, Categories: tt.want}, got)
+		})
+	}
+}
+
+func TestReportOverspentBudget(t *testing.T) {
+	st := memory.New()
+	repos := st.Repos()
+	ctx := context.Background()
+	_, err := repos.Expenses.Add(ctx, domain.Transaction{Amount: 750, Category: "еда", Date: day(10, 1)})
+	require.NoError(t, err)
+	require.NoError(t, repos.Budgets.Upsert(ctx, domain.Budget{Category: "еда", Limit: 500}))
+
+	got, err := New(repos, st).GetReportSummary(ctx, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	require.Len(t, got.Categories, 1)
+	require.NotNil(t, got.Categories[0].PercentOfBudget)
+	assert.Equal(t, 150.0, *got.Categories[0].PercentOfBudget)
+}
+
+// failingBudgets - бюджеты, List которых возвращает ошибку.
+type failingBudgets struct {
+	domain.BudgetRepository
+	err error
+}
+
+func (f failingBudgets) List(context.Context) ([]domain.Budget, error) { return nil, f.err }
+
+func TestReportBudgetsErrorAborts(t *testing.T) {
+	svc, p, lg := newProbe(t, catNames(2), modePass)
+	s := svc.(*service)
+	s.repos.Budgets = failingBudgets{BudgetRepository: s.repos.Budgets, err: errBoom}
+
+	_, err := svc.GetReportSummary(context.Background(), day(10, 1), day(10, 31))
+	require.ErrorIs(t, err, errBoom)
+	assert.EqualValues(t, 0, p.active.Load())
+	assert.Equal(t, 1, lg.count("report: calculation aborted"))
+	assert.Equal(t, 1, lg.count("report: heartbeat stopped"))
+}
+
+func TestReportBudgetsCanceledContext(t *testing.T) {
+	svc, _, lg := newProbe(t, catNames(2), modeCtx)
+	s := svc.(*service)
+	require.NoError(t, s.repos.Budgets.Upsert(context.Background(), domain.Budget{Category: "cat00", Limit: 10}))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 1, lg.count("report: heartbeat stopped"))
+}

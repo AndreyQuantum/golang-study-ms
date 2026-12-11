@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -320,4 +322,94 @@ func TestImportCanceledContextOverPg(t *testing.T) {
 	var n int
 	require.NoError(t, pool.QueryRow(`SELECT COUNT(*) FROM expenses`).Scan(&n))
 	assert.Zero(t, n)
+}
+
+func TestReportWithBudgetsOverPg(t *testing.T) {
+	pool, _ := integrationEnv(t)
+	captureLog(t)
+	svc, closeFn, err := New(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closeFn() })
+	ctx := context.Background()
+
+	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 500}))
+	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "кино", Limit: 100}))
+	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 450, Category: "еда", Date: testDate})
+	require.NoError(t, err)
+	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 10, Category: "такси", Date: testDate})
+	require.NoError(t, err)
+	// перерасход в обход сервиса: отчёт показывает процент больше 100
+	_, err = pool.ExecContext(ctx, `INSERT INTO expenses (amount, category, date) VALUES (300, 'кино', $1)`, testDate)
+	require.NoError(t, err)
+
+	got, err := svc.GetReportSummary(ctx, testDate, testDate)
+	require.NoError(t, err)
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"from":"2026-10-01","to":"2026-10-01","total":760,"categories":[
+		{"category":"еда","total":450,"budget":500,"percent_of_budget":90},
+		{"category":"кино","total":300,"budget":100,"percent_of_budget":300},
+		{"category":"такси","total":10}]}`, string(raw))
+
+	// бюджет без расходов за период: total 0 и процент 0
+	other := testDate.AddDate(0, 0, 1)
+	got, err = svc.GetReportSummary(ctx, other, other)
+	require.NoError(t, err)
+	raw, err = json.Marshal(got)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"from":"2026-10-02","to":"2026-10-02","total":0,"categories":[
+		{"category":"еда","total":0,"budget":500,"percent_of_budget":0},
+		{"category":"кино","total":0,"budget":100,"percent_of_budget":0}]}`, string(raw))
+}
+
+func TestReportCacheInvalidatedOverPg(t *testing.T) {
+	_, mr := integrationEnv(t)
+	buf := captureLog(t)
+	svc, closeFn, err := New(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closeFn() })
+	ctx := context.Background()
+	key := "report:summary:2026-10-01:2026-10-01"
+
+	writes := []struct {
+		name string
+		op   func() error
+	}{
+		{"add transaction", func() error {
+			_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1, Category: "food", Date: testDate})
+			return err
+		}},
+		{"bulk import", func() error {
+			_, err := svc.ImportTransactions(ctx, []domain.Transaction{{Amount: 1, Category: "food", Date: testDate}}, 2)
+			return err
+		}},
+		{"csv import", func() error {
+			_, err := svc.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2026-10-01,food,1\n"), 2)
+			return err
+		}},
+		{"set budget", func() error {
+			return svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100})
+		}},
+	}
+	want := 0.0
+	for _, w := range writes {
+		t.Run(w.name, func(t *testing.T) {
+			_, err := svc.GetReportSummary(ctx, testDate, testDate)
+			require.NoError(t, err)
+			require.True(t, mr.Exists(key), "отчёт закеширован")
+			require.NoError(t, mr.Set("budgets:keep", "1"))
+
+			require.NoError(t, w.op())
+			assert.False(t, mr.Exists(key), "запись сбрасывает кеш отчёта")
+			assert.True(t, mr.Exists("budgets:keep"))
+
+			if w.name != "set budget" {
+				want++
+			}
+			got, err := svc.GetReportSummary(ctx, testDate, testDate)
+			require.NoError(t, err)
+			assert.Equal(t, want, got.Total)
+		})
+	}
+	assert.Equal(t, len(writes)+1, strings.Count(buf.String(), "cache miss "+key))
 }

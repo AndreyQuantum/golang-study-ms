@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,15 +19,18 @@ import (
 )
 
 type fakeCache struct {
-	mu      sync.Mutex
-	data    map[string][]byte
-	ttls    map[string]time.Duration
-	getErr  error
-	setErr  error
-	delErr  error
-	deleted []string
-	gets    int
-	sets    int
+	mu        sync.Mutex
+	data      map[string][]byte
+	ttls      map[string]time.Duration
+	getErr    error
+	setErr    error
+	delErr    error
+	prefixErr error
+	deleted   []string
+	prefixes  []string // аргументы DeleteByPrefix по порядку
+	prefixCtx []error  // ctx.Err() в момент каждого DeleteByPrefix
+	gets      int
+	sets      int
 }
 
 func newFakeCache() *fakeCache {
@@ -74,6 +78,35 @@ func (f *fakeCache) Delete(_ context.Context, keys ...string) error {
 		f.deleted = append(f.deleted, k)
 	}
 	return nil
+}
+
+func (f *fakeCache) DeleteByPrefix(ctx context.Context, prefix string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prefixes = append(f.prefixes, prefix)
+	f.prefixCtx = append(f.prefixCtx, ctx.Err())
+	if f.prefixErr != nil {
+		return f.prefixErr
+	}
+	for k := range f.data {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.data, k)
+		}
+	}
+	return nil
+}
+
+func (f *fakeCache) prefixCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.prefixes...)
+}
+
+func (f *fakeCache) has(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.data[key]
+	return ok
 }
 
 type countingService struct {
@@ -324,4 +357,22 @@ func TestCachedHitSkipsInner(t *testing.T) {
 	_, err = s.GetReportSummary(ctx, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, 1, inner.reportCalls)
+}
+
+func TestCachedPassesThroughCSV(t *testing.T) {
+	captureLog(t)
+	fc := newFakeCache()
+	s := NewCached(newService(), fc)
+	ctx := context.Background()
+
+	summary, err := s.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2026-10-01,еда,10\nbad,еда,1\n"), 2)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Accepted)
+	require.Len(t, summary.Errors, 1)
+	assert.Equal(t, 3, summary.Errors[0].Index)
+
+	got, err := s.ExportTransactionsCSV(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "id,date,category,amount,description\n1,2026-10-01,еда,10,\n", string(got))
+	assert.Zero(t, fc.gets+fc.sets, "CSV не читает и не пишет кеш")
 }
