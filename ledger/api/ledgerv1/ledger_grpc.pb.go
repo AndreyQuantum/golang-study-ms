@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v3.21.12
-// source: ledger.proto
+// source: ledger/v1/ledger.proto
 
 // Сервис Ledger: бюджеты, транзакции, отчёт по категориям, пакетный импорт и CSV.
 // Деньги - double (как в домене ledger), даты - строки YYYY-MM-DD.
@@ -420,5 +420,5 @@ var LedgerService_ServiceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
-	Metadata: "ledger.proto",
+	Metadata: "ledger/v1/ledger.proto",
 }
