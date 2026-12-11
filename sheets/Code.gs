@@ -118,7 +118,26 @@ const ERROR_TEXTS = {
   'internal error': 'внутренняя ошибка сервера',
   'internal server error': 'внутренняя ошибка сервера',
   'request timeout': 'API не успело ответить (таймаут)',
+  'not found': 'метод не найден',
+  'method not allowed': 'метод не поддерживается',
+  'ledger service unavailable': 'сервис учета (ledger) недоступен',
+  'auth service unavailable': 'сервис авторизации недоступен',
+  'missing or invalid token': 'нет токена или он недействителен',
+  'failed to read request body': 'не удалось прочитать тело запроса',
+  'request body must not be empty': 'тело запроса пустое',
+  'request body too large': 'тело запроса слишком большое',
+  'request body must be a JSON array of transactions': 'тело запроса должно быть JSON-массивом транзакций',
 };
+
+/** Переводы текстов ошибок с подставляемыми значениями: [шаблон, функция сборки перевода]. */
+const ERROR_PATTERNS = [
+  [/^(\w+) query parameter is required$/, function (m) { return 'не указан параметр запроса «' + m[1] + '»'; }],
+  [/^(\w+) must be in YYYY-MM-DD format$/, function (m) { return 'параметр «' + m[1] + '» должен быть в формате YYYY-MM-DD'; }],
+  [/^workers must be an integer between (\d+) and (\d+)$/, function (m) { return 'workers должно быть целым числом от ' + m[1] + ' до ' + m[2]; }],
+  [/^too many transactions: at most (\d+) per request$/, function (m) { return 'слишком много транзакций: не больше ' + m[1] + ' за запрос'; }],
+  [/^request body must contain a single (.+)$/, function (m) { return 'тело запроса должно содержать ровно один ' + m[1]; }],
+  [/^invalid JSON: (.+)$/, function (m) { return 'некорректный JSON: ' + m[1]; }],
+];
 
 // ---------------------------------------------------------------------------
 // Меню
@@ -415,13 +434,16 @@ function apiRequest_(method, path, options) {
  * @return {string}
  */
 function describeHttpError_(status, json, text) {
+  if (status === 404) {
+    // 404 разбираем до json.error: gateway отвечает {"error":"not found"}, и причина почти всегда в адресе
+    return 'Ошибка API 404: метод не найден. Проверьте, что адрес API указывает на gateway, без лишнего пути ' +
+      '(например, без /api или /swagger в конце): нужен только https://хост.';
+  }
   const apiText = json && typeof json.error === 'string' ? json.error : '';
   if (apiText) {
     return 'Ошибка API ' + status + ': ' + humanizeError_(apiText);
   }
   switch (status) {
-    case 404:
-      return 'Ошибка API 404: метод не найден. Проверьте, что адрес API указывает на gateway, без лишнего пути.';
     case 502:
     case 503:
     case 530:
@@ -438,7 +460,12 @@ function describeHttpError_(status, json, text) {
  */
 function humanizeError_(message) {
   const text = String(message || '').trim();
-  return ERROR_TEXTS[text] || text;
+  if (ERROR_TEXTS[text]) return ERROR_TEXTS[text];
+  for (let i = 0; i < ERROR_PATTERNS.length; i++) {
+    const m = ERROR_PATTERNS[i][0].exec(text);
+    if (m) return ERROR_PATTERNS[i][1](m);
+  }
+  return text;
 }
 
 /**
