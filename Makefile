@@ -2,7 +2,7 @@
 # Переменные подхватываются из .env (make env создает его из .env.example).
 
 SHELL := bash
-MODULES := ledger auth gateway
+MODULES := ledger auth gateway hw1
 GOOSE := github.com/pressly/goose/v3/cmd/goose@v3.30.2
 
 -include .env
@@ -19,7 +19,7 @@ MIGRATE_URL := $(or $(DATABASE_URL),postgres://$(PG_USER):$(PG_PASS)@127.0.0.1:$
 
 help:
 	@echo "build         - собрать бинари ledger, auth, gateway в bin/"
-	@echo "test          - go test ./... во всех модулях"
+	@echo "test          - go test ./... во всех модулях (ledger, auth, gateway, hw1)"
 	@echo "cover         - покрытие: cover.out в каждом модуле и итоговый процент"
 	@echo "migrate-up    - применить миграции ledger и auth (goose, БД из .env на 127.0.0.1)"
 	@echo "migrate-down  - откатить по одной миграции ledger и auth"
