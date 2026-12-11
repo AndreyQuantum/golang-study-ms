@@ -44,6 +44,13 @@ func New(ctx context.Context) (Service, func() error, error) {
 	return app.New(ctx)
 }
 
+// Migrate применяет встроенные в бинарь миграции (каталог migrations, goose, таблица goose_db_version) к базе
+// из того же окружения, что и New (DATABASE_URL или DB_*). Повторный вызов на мигрированной базе ничего не меняет.
+// New миграции не запускает: Migrate вызывают явно, например по флагу при старте.
+func Migrate(ctx context.Context) error {
+	return app.MigrateFromEnv(ctx)
+}
+
 // NewInMemory возвращает сервис на репозиториях в памяти: для тестов и демо без БД.
 func NewInMemory() Service {
 	return app.NewInMemory()

@@ -3,6 +3,7 @@ package ledger_test
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -228,4 +229,21 @@ func TestServiceCSV(t *testing.T) {
 	var ve *ledger.ValidationError
 	require.True(t, errors.As(err, &ve))
 	assert.Equal(t, "file", ve.Field)
+}
+
+func TestMigrateWithBadDatabase(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:y@127.0.0.1:1/z?sslmode=disable")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	assert.Error(t, ledger.Migrate(ctx))
+}
+
+func TestMigrateIsIdempotent(t *testing.T) {
+	dsn := os.Getenv("LEDGER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("LEDGER_TEST_DATABASE_URL is not set")
+	}
+	t.Setenv("DATABASE_URL", dsn)
+	require.NoError(t, ledger.Migrate(context.Background()), "база уже мигрирована: повторный Migrate без ошибок")
+	require.NoError(t, ledger.Migrate(context.Background()))
 }
