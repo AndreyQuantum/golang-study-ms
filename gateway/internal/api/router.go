@@ -49,6 +49,10 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"message": "pong"})
 	})
 
+	r.Get("/swagger", swaggerRedirect)
+	r.Get("/swagger/", swaggerUI)
+	r.Get("/swagger/openapi.yaml", swaggerSpec)
+
 	r.Route("/api", func(r chi.Router) {
 		r.Post("/transactions", h.createTransaction)
 		r.Post("/transactions/bulk", h.bulkImport)
