@@ -115,9 +115,9 @@ func TestImportCSVRealService(t *testing.T) {
 			path: importPath + "?workers=1",
 			body: "\xEF\xBB\xBFDate, Category ,AMOUNT\n" +
 				"2025-09-02,еда,10\n" + // 2
-				"2025-09-03,еда,-1\n" + // 3
+				"2025-09-03,еда,0\n" + // 3
 				"\n" + // 4 - пустая строка пропускается
-				"03.09.2025,еда,1\n" + // 5
+				"2025/09/03,еда,1\n" + // 5
 				"2025-09-04,еда,abc\n", // 6
 			want: `{"accepted":1,"rejected":3,"errors":[
 				{"line":3,"error":"amount must be positive"},

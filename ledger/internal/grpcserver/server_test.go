@@ -277,7 +277,7 @@ func TestCSV(t *testing.T) {
 	data := "date,category,amount,description\n" +
 		"2025-09-10,еда,10,обед\n" +
 		"2025-09-10,еда,1,перекус\n" +
-		"10.09.2025,такси,5,\n" +
+		"2025/09/10,такси,5,\n" +
 		"2025-09-11,такси,abc,\n" +
 		"2025-09-12,такси,7,вокзал\n"
 	resp, err := client.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{Data: []byte(data), Workers: 1}) // один воркер: порядок вставки определён

@@ -210,7 +210,7 @@ func TestServiceCSV(t *testing.T) {
 	svc := ledger.NewInMemory()
 	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 15}))
 
-	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n01.10.2026,такси,1,\n"
+	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n2026/10/01,такси,1,\n"
 	summary, err := svc.ImportTransactionsCSV(ctx, []byte(data), 1) // один воркер: порядок строк детерминирован, иначе бюджет "съест" случайная строка
 	require.NoError(t, err)
 	assert.Equal(t, 1, summary.Accepted)

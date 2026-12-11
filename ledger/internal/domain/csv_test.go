@@ -3,9 +3,13 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,7 +100,7 @@ func TestParseTransactionsCSV(t *testing.T) {
 		},
 		{
 			name: "multiline quoted field keeps file line numbers",
-			in:   "date,category,amount,description\n2025-09-10,еда,1,\"две\nстроки\"\n2025-09-11,еда,-1,\n",
+			in:   "date,category,amount,description\n2025-09-10,еда,1,\"две\nстроки\"\n2025-09-11,еда,0,\n",
 			wantRows: []CSVRow{
 				{Line: 2, Tx: tx(1, "еда", "две\nстроки", date(2025, 9, 10))},
 			},
@@ -105,7 +109,7 @@ func TestParseTransactionsCSV(t *testing.T) {
 		{
 			name: "row errors by file line",
 			in: "date,category,amount\n" +
-				"10.09.2025,еда,1\n" + // 2
+				"09/10/2025,еда,1\n" + // 2
 				"2025-09-10,еда,abc\n" + // 3
 				"2025-09-10,еда,12,5\n" + // 4: лишнее поле
 				"2025-09-10,,1\n" + // 5
@@ -246,4 +250,148 @@ func TestCSVRoundTrip(t *testing.T) {
 		want.ID = 0
 		assert.Equal(t, want, r.Tx)
 	}
+}
+
+func TestParseBankStatementFormats(t *testing.T) {
+	t.Parallel()
+	tx := func(amount float64, category, desc string, d time.Time) Transaction {
+		return Transaction{Amount: amount, Category: category, Description: desc, Date: d}
+	}
+	tests := []struct {
+		name     string
+		in       string
+		wantRows []CSVRow
+		wantErrs map[int]string
+	}{
+		{
+			name:     "semicolon, russian headers, decimal comma, minus is expense",
+			in:       "Дата;Категория;Сумма;Описание\n01.09.2025;еда;-1 234,50;обед\n",
+			wantRows: []CSVRow{{Line: 2, Tx: tx(1234.5, "еда", "обед", date(2025, 9, 1))}},
+		},
+		{
+			name:     "tab delimiter",
+			in:       "date\tcategory\tamount\n2025-09-01\tеда\t-10\n",
+			wantRows: []CSVRow{{Line: 2, Tx: tx(10, "еда", "", date(2025, 9, 1))}},
+		},
+		{
+			name:     "semicolon with commas inside quoted field",
+			in:       "date;category;amount;description\n2025-09-01;еда;5;\"хлеб, молоко\"\n",
+			wantRows: []CSVRow{{Line: 2, Tx: tx(5, "еда", "хлеб, молоко", date(2025, 9, 1))}},
+		},
+		{
+			name:     "amount operation wins over amount payment",
+			in:       "Дата платежа;Категория;Сумма платежа;Сумма операции\n01.09.2025;еда;100;200\n",
+			wantRows: []CSVRow{{Line: 2, Tx: tx(200, "еда", "", date(2025, 9, 1))}},
+		},
+		{
+			name:     "description synonyms",
+			in:       "дата;категория;сумма;Назначение платежа\n01.09.2025;еда;1;ужин\n",
+			wantRows: []CSVRow{{Line: 2, Tx: tx(1, "еда", "ужин", date(2025, 9, 1))}},
+		},
+		{
+			name: "date layouts and amount spellings",
+			in: "date;category;amount\n" +
+				"2025-09-01;a;1\n" + // 2
+				"02.09.2025;a;2,5\n" + // 3
+				"03.09.2025 10:30;a;3.5\n" + // 4
+				"04.09.2025 10:30:59;a;1\u00a0000,00 RUB\n" + // 5: неразрывный пробел
+				"05.09.2025;a;7 ₽\n" + // 6
+				"06.09.2025;a;1.234,50 руб.\n" + // 7
+				"07.09.2025;a;1,234.50\n", // 8
+			wantRows: []CSVRow{
+				{Line: 2, Tx: tx(1, "a", "", date(2025, 9, 1))},
+				{Line: 3, Tx: tx(2.5, "a", "", date(2025, 9, 2))},
+				{Line: 4, Tx: tx(3.5, "a", "", date(2025, 9, 3))},
+				{Line: 5, Tx: tx(1000, "a", "", date(2025, 9, 4))},
+				{Line: 6, Tx: tx(7, "a", "", date(2025, 9, 5))},
+				{Line: 7, Tx: tx(1234.5, "a", "", date(2025, 9, 6))},
+				{Line: 8, Tx: tx(1234.5, "a", "", date(2025, 9, 7))},
+			},
+		},
+		{
+			name: "statement: income rows rejected, expenses use absolute value",
+			in:   "date,category,amount\n2025-09-01,еда,-10\n2025-09-02,зарплата,100\n2025-09-03,еда,-5\n2025-09-04,еда,0\n",
+			wantRows: []CSVRow{
+				{Line: 2, Tx: tx(10, "еда", "", date(2025, 9, 1))},
+				{Line: 4, Tx: tx(5, "еда", "", date(2025, 9, 3))},
+			},
+			wantErrs: map[int]string{3: "income row skipped", 5: "amount must be positive"},
+		},
+		{
+			name:     "no negatives: positive amounts are expenses as before",
+			in:       "date,category,amount\n2025-09-01,еда,10\n2025-09-02,еда,0\n",
+			wantRows: []CSVRow{{Line: 2, Tx: tx(10, "еда", "", date(2025, 9, 1))}},
+			wantErrs: map[int]string{3: "amount must be positive"},
+		},
+		{
+			name:     "bad amounts",
+			in:       "date,category,amount\n2025-09-01,еда,руб\n2025-09-01,еда,1,2,3\n2025-09-01,еда,inf\n",
+			wantErrs: map[int]string{2: "amount must be a number", 3: "row must have 3 fields, got 5", 4: "amount must be a number"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rows, errs, err := ParseTransactionsCSV([]byte(tt.in))
+			require.NoError(t, err)
+			if tt.wantRows == nil {
+				tt.wantRows = []CSVRow{}
+			}
+			assert.Equal(t, tt.wantRows, rows)
+			got := map[int]string{}
+			for _, e := range errs {
+				got[e.Index] = e.Err.Error()
+			}
+			if tt.wantErrs == nil {
+				tt.wantErrs = map[int]string{}
+			}
+			assert.Equal(t, tt.wantErrs, got)
+		})
+	}
+}
+
+func TestParseCSVEncodings(t *testing.T) {
+	t.Parallel()
+	const src = "Дата операции;Категория;Сумма операции;Назначение платежа\n01.09.2025;еда;-100,50;Обед\n"
+	want := []CSVRow{{Line: 2, Tx: Transaction{Amount: 100.5, Category: "еда", Description: "Обед", Date: date(2025, 9, 1)}}}
+
+	t.Run("windows-1251", func(t *testing.T) {
+		t.Parallel()
+		raw, err := charmap.Windows1251.NewEncoder().Bytes([]byte(src))
+		require.NoError(t, err)
+		require.False(t, utf8.Valid(raw))
+		rows, errs, err := ParseTransactionsCSV(raw)
+		require.NoError(t, err)
+		assert.Empty(t, errs)
+		assert.Equal(t, want, rows)
+	})
+	t.Run("utf-8 with bom", func(t *testing.T) {
+		t.Parallel()
+		rows, errs, err := ParseTransactionsCSV([]byte("\xEF\xBB\xBF" + src))
+		require.NoError(t, err)
+		assert.Empty(t, errs)
+		assert.Equal(t, want, rows)
+	})
+	t.Run("garbage bytes are not an internal error", func(t *testing.T) {
+		t.Parallel()
+		_, _, err := ParseTransactionsCSV([]byte("\xff\xfe\x00\x01\x02"))
+		var ve *ValidationError
+		require.ErrorAs(t, err, &ve)
+		assert.Equal(t, "file", ve.Field)
+	})
+}
+
+func TestParseBankStatementExample(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../../../sheets/examples/bank-statement.csv")
+	require.NoError(t, err)
+	rows, errs, err := ParseTransactionsCSV(data)
+	require.NoError(t, err)
+	require.Len(t, rows, 6)
+	require.Len(t, errs, 1)
+	assert.Equal(t, 6, errs[0].Index)
+	assert.Equal(t, "income row skipped", errs[0].Err.Error())
+	assert.Equal(t, Transaction{Amount: 35000, Category: "жильё", Description: "Аренда квартиры за сентябрь", Date: date(2025, 9, 1)}, rows[0].Tx)
+	assert.Equal(t, 2350.5, rows[1].Tx.Amount)
+	assert.Equal(t, 1500.0, rows[2].Tx.Amount)
 }
