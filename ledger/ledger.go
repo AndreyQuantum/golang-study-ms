@@ -3,6 +3,11 @@
 // Весь код лежит в ledger/internal (domain, service, repository, app), а другие модули (gateway) не могут
 // импортировать internal-пакеты. Поэтому этот пакет только выводит наружу нужные типы алиасами и фабрику.
 // Алиасы дают те же самые типы, так что errors.Is и errors.As работают у вызывающего кода.
+//
+// Service кроме записи, списков и отчёта умеет CSV: ExportTransactionsCSV отдаёт все транзакции
+// (id,date,category,amount,description), ImportTransactionsCSV импортирует файл пулом воркеров. Ошибки файла
+// (пустой, нет колонки date/category/amount, больше MaxImportItems строк) - *ValidationError с Field "file",
+// ошибки строк - в ImportSummary.Errors, где ImportError.Index - номер строки файла (заголовок - строка 1).
 package ledger
 
 import (

@@ -325,3 +325,21 @@ func TestCachedHitSkipsInner(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, inner.reportCalls)
 }
+
+func TestCachedPassesThroughCSV(t *testing.T) {
+	captureLog(t)
+	fc := newFakeCache()
+	s := NewCached(newService(), fc)
+	ctx := context.Background()
+
+	summary, err := s.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2026-10-01,еда,10\nbad,еда,1\n"), 2)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Accepted)
+	require.Len(t, summary.Errors, 1)
+	assert.Equal(t, 3, summary.Errors[0].Index)
+
+	got, err := s.ExportTransactionsCSV(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "id,date,category,amount,description\n1,2026-10-01,еда,10,\n", string(got))
+	assert.Zero(t, fc.gets+fc.sets, "CSV не читает и не пишет кеш")
+}

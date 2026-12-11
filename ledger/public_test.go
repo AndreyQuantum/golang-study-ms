@@ -203,3 +203,29 @@ func TestServiceImport(t *testing.T) {
 	_, err = svc.ImportTransactions(ctx, make([]ledger.Transaction, ledger.MaxImportItems+1), 1)
 	assert.True(t, errors.As(err, &ve))
 }
+
+func TestServiceCSV(t *testing.T) {
+	ctx := context.Background()
+	svc := ledger.NewInMemory()
+	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 15}))
+
+	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n01.10.2026,такси,1,\n"
+	summary, err := svc.ImportTransactionsCSV(ctx, []byte(data), ledger.DefaultImportWorkers)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Accepted)
+	assert.Equal(t, 2, summary.Rejected)
+	require.Len(t, summary.Errors, 2)
+	assert.Equal(t, 3, summary.Errors[0].Index)
+	assert.True(t, errors.Is(summary.Errors[0], ledger.ErrBudgetExceeded))
+	assert.Equal(t, 4, summary.Errors[1].Index)
+	assert.EqualError(t, summary.Errors[1].Err, "date must be in YYYY-MM-DD format")
+
+	out, err := svc.ExportTransactionsCSV(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "id,date,category,amount,description\n1,2026-10-01,еда,10,ланч\n", string(out))
+
+	_, err = svc.ImportTransactionsCSV(ctx, []byte("date,amount\n"), 1)
+	var ve *ledger.ValidationError
+	require.True(t, errors.As(err, &ve))
+	assert.Equal(t, "file", ve.Field)
+}

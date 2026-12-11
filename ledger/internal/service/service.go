@@ -23,6 +23,11 @@ type Service interface {
 	GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error)
 	// ImportTransactions добавляет пакет транзакций пулом из workers горутин; см. import.go.
 	ImportTransactions(ctx context.Context, txs []domain.Transaction, workers int) (domain.ImportSummary, error)
+	// ExportTransactionsCSV отдаёт все транзакции в CSV в порядке ListTransactions; см. csv.go.
+	ExportTransactionsCSV(ctx context.Context) ([]byte, error)
+	// ImportTransactionsCSV импортирует транзакции из CSV пулом ImportTransactions. Ошибки файла - *domain.ValidationError
+	// с Field "file"; ошибки строк - в сводке, ImportError.Index = номер строки файла; см. csv.go.
+	ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (domain.ImportSummary, error)
 }
 
 type service struct {
