@@ -95,7 +95,7 @@ curl -X POST "http://localhost:8080/api/transactions/bulk?workers=8" -H "Content
 # 200 {"accepted":1,"rejected":1,"errors":[{"index":1,"error":"amount must be positive"}]}
 ```
 
-Второй запрос отчёта подряд берётся из Redis: в логе gateway видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд и не сбрасывается при добавлении транзакций, поэтому может отставать до 30 секунд.
+Второй запрос отчёта подряд берётся из Redis: в логе gateway видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger сбрасывает все ключи `report:summary:*`, и следующий запрос снова считается.
 
 ## Тесты
 
