@@ -24,12 +24,16 @@ type fakeService struct {
 	wait bool // блокироваться до отмены ctx и вернуть ctx.Err()
 
 	importSummary ledger.ImportSummary // что вернёт ImportTransactions (Errors nil превращается в пустой срез)
+	exportCSV     []byte               // что вернёт ExportTransactionsCSV
+	csvSummary    ledger.ImportSummary // что вернёт ImportTransactionsCSV (Errors nil превращается в пустой срез)
 
 	mu            sync.Mutex
 	calls         int
 	gotCtx        context.Context
 	importWorkers int
 	importInput   []ledger.Transaction
+	csvWorkers    int
+	csvInput      []byte
 }
 
 var _ ledger.Service = (*fakeService)(nil)
@@ -92,11 +96,31 @@ func (f *fakeService) ImportTransactions(ctx context.Context, txs []ledger.Trans
 }
 
 func (f *fakeService) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
-	return []byte{}, f.record(ctx)
+	f.mu.Lock()
+	data := f.exportCSV
+	f.mu.Unlock()
+	if data == nil {
+		data = []byte{}
+	}
+	return data, f.record(ctx)
 }
 
-func (f *fakeService) ImportTransactionsCSV(ctx context.Context, _ []byte, _ int) (ledger.ImportSummary, error) {
-	return ledger.ImportSummary{Errors: []ledger.ImportError{}}, f.record(ctx)
+func (f *fakeService) ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (ledger.ImportSummary, error) {
+	f.mu.Lock()
+	f.csvWorkers = workers
+	f.csvInput = data
+	summary := f.csvSummary
+	f.mu.Unlock()
+	if summary.Errors == nil {
+		summary.Errors = []ledger.ImportError{}
+	}
+	return summary, f.record(ctx)
+}
+
+func (f *fakeService) lastCSVImport() (int, []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.csvWorkers, f.csvInput
 }
 
 func (f *fakeService) lastImport() (int, []ledger.Transaction) {

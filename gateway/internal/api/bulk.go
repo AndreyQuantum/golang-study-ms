@@ -36,9 +36,9 @@ func parseWorkers(r *http.Request) (int, error) {
 	return n, nil
 }
 
-// itemErrorMessage - текст отказа по элементу. Тексты те же, что у POST /api/transactions;
-// неожиданные ошибки наружу не отдаются, их подробности попадают только в лог.
-func itemErrorMessage(index int, err error) string {
+// itemErrorMessage - текст отказа по элементу (bulk) или строке (CSV). Тексты те же, что у POST /api/transactions;
+// неожиданные ошибки наружу не отдаются, их подробности попадают только в лог с префиксом what ("bulk import: item").
+func itemErrorMessage(what string, index int, err error) string {
 	var ve *ledger.ValidationError
 	switch {
 	case errors.Is(err, ledger.ErrBudgetExceeded):
@@ -46,7 +46,7 @@ func itemErrorMessage(index int, err error) string {
 	case errors.As(err, &ve):
 		return ve.Message
 	default:
-		log.Printf("bulk import: item %d: %v", index, err)
+		log.Printf("%s %d: %v", what, index, err)
 		return "internal error"
 	}
 }
@@ -61,7 +61,7 @@ func buildBulkResponse(convErrs []ImportItemError, s ledger.ImportSummary, origI
 		if idx >= 0 && idx < len(origIdx) {
 			idx = origIdx[idx]
 		}
-		errs = append(errs, ImportItemError{Index: idx, Error: itemErrorMessage(idx, e.Err)})
+		errs = append(errs, ImportItemError{Index: idx, Error: itemErrorMessage("bulk import: item", idx, e.Err)})
 	}
 	slices.SortFunc(errs, func(a, b ImportItemError) int { return cmp.Compare(a.Index, b.Index) })
 	return BulkImportResponse{Accepted: s.Accepted, Rejected: len(convErrs) + s.Rejected, Errors: errs}

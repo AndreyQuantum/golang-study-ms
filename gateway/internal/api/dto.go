@@ -89,9 +89,13 @@ func NewBudgetResponses(budgets []ledger.Budget) []BudgetResponse {
 	return result
 }
 
+// CategoryTotalResponse - строка отчёта. Budget и PercentOfBudget - указатели: поля есть только у категорий с бюджетом,
+// а 0 (бюджет без расходов) не должен пропадать из JSON, как было бы с omitempty у float64.
 type CategoryTotalResponse struct {
-	Category string  `json:"category"`
-	Total    float64 `json:"total"`
+	Category        string   `json:"category"`
+	Total           float64  `json:"total"`
+	Budget          *float64 `json:"budget,omitempty"`
+	PercentOfBudget *float64 `json:"percent_of_budget,omitempty"`
 }
 
 type ReportSummaryResponse struct {
@@ -104,9 +108,23 @@ type ReportSummaryResponse struct {
 func NewReportSummaryResponse(r ledger.ReportSummary) ReportSummaryResponse {
 	categories := make([]CategoryTotalResponse, 0, len(r.Categories))
 	for _, c := range r.Categories {
-		categories = append(categories, CategoryTotalResponse{Category: c.Category, Total: c.Total})
+		categories = append(categories, CategoryTotalResponse{
+			Category:        c.Category,
+			Total:           c.Total,
+			Budget:          copyFloat(c.Budget),
+			PercentOfBudget: copyFloat(c.PercentOfBudget),
+		})
 	}
 	return ReportSummaryResponse{From: r.From, To: r.To, Total: r.Total, Categories: categories}
+}
+
+// copyFloat копирует значение по указателю, чтобы DTO не делил память с результатом сервиса (тот может лежать в кеше).
+func copyFloat(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // ImportItemError - отказ по одному элементу пакетного импорта; Index - позиция в исходном массиве запроса.
@@ -126,4 +144,42 @@ type BulkImportResponse struct {
 type BulkImportTimeoutResponse struct {
 	Error string `json:"error"`
 	BulkImportResponse
+}
+
+// CSVLineError - отказ по одной строке CSV-импорта; Line - номер строки файла (заголовок - 1, первая строка данных - 2).
+type CSVLineError struct {
+	Line  int    `json:"line"`
+	Error string `json:"error"`
+}
+
+// CSVImportResponse - ответ POST /api/transactions/import. Errors всегда массив, не null.
+type CSVImportResponse struct {
+	Accepted int            `json:"accepted"`
+	Rejected int            `json:"rejected"`
+	Errors   []CSVLineError `json:"errors"`
+}
+
+// CSVImportTimeoutResponse - тело 504 CSV-импорта: error плюс частичная сводка, как BulkImportTimeoutResponse.
+type CSVImportTimeoutResponse struct {
+	Error string `json:"error"`
+	CSVImportResponse
+}
+
+// CredentialsRequest - тело POST /api/auth/register и /api/auth/login.
+type CredentialsRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// UserResponse - ответ 201 POST /api/auth/register.
+type UserResponse struct {
+	ID    int64  `json:"id"`
+	Email string `json:"email"`
+}
+
+// TokenResponse - ответ 200 POST /api/auth/login; ExpiresIn - срок жизни токена в секундах.
+type TokenResponse struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int64  `json:"expires_in"`
 }
