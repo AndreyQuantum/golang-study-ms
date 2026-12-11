@@ -35,6 +35,12 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 Команды выполняются из корня репозитория. Таблицы: `budgets` (`category` уникальна, `limit_amount > 0`) и `expenses`
 (`amount <> 0`, индекс `expenses_category_date_idx` по `(category, date)`).
 
+Те же файлы встроены в бинарь: `migrations/embed.go` (`//go:embed *.sql`, `var FS embed.FS`). Без goose CLI схему применяет
+`ledger.Migrate(ctx)`: DSN берётся из того же окружения, что у `ledger.New` (`DATABASE_URL` или `DB_*`), миграции применяет библиотека goose
+(`internal/app/migrate.go`: Provider API, диалект postgres, стандартная таблица `goose_db_version`, advisory-блокировка на время миграции).
+Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 2)` и ничего не меняет.
+`ledger.New` миграции не запускает.
+
 ## Переменные окружения
 
 | Переменная       | По умолчанию | Описание                                                       |
@@ -105,6 +111,7 @@ gateway ──> ledger (публичный пакет: алиасы типов, 
 - `internal/service` - вся бизнес-логика. Знает только интерфейсы domain: ни `database/sql`, ни pgx, ни Redis, ни конкретные репозитории.
 - `internal/app` - единственное место, где собирают всё вместе и знают про `internal/db` и `internal/cache`.
 - Корневой пакет `ledger` зависит от `domain`, `service` и `app`.
+- `migrations` импортирует только `embed`; встроенные миграции и библиотеку goose подключает только `app` (это тоже проверяет `arch_test.go`).
 
 Каталог `internal` закрыт для других модулей, а `gateway` - отдельный модуль (`replace => ../ledger`), поэтому он не может импортировать
 `ledger/internal/...`. Корневой пакет `ledger` выводит наружу всё нужное алиасами типов: `ledger.Service = service.Service`,
@@ -122,6 +129,15 @@ type Service interface {
     ListTransactions(ctx context.Context) ([]Transaction, error)
     GetReportSummary(ctx context.Context, from, to time.Time) (ReportSummary, error)
     ImportTransactions(ctx context.Context, txs []Transaction, workers int) (ImportSummary, error)
+    ExportTransactionsCSV(ctx context.Context) ([]byte, error)
+    ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (ImportSummary, error)
+}
+
+type CategoryTotal struct {
+    Category        string   `json:"category"`
+    Total           float64  `json:"total"`
+    Budget          *float64 `json:"budget,omitempty"`            // только у категорий с бюджетом
+    PercentOfBudget *float64 `json:"percent_of_budget,omitempty"` // Total/Budget*100, 2 знака
 }
 
 type ImportSummary struct { Accepted, Rejected int; Errors []ImportError } // Errors не nil, по возрастанию Index
@@ -130,6 +146,7 @@ const DefaultImportWorkers, MaxImportWorkers, MaxImportItems = 4, 32, 1000
 
 func New(ctx context.Context) (Service, func() error, error) // PostgreSQL + Redis
 func NewInMemory() Service                                     // репозитории в памяти, без кеша
+func Migrate(ctx context.Context) error                        // встроенные миграции goose, DSN из DATABASE_URL / DB_*
 func CheckValid(v Validatable) error
 var ErrBudgetExceeded error
 ```
@@ -138,12 +155,17 @@ var ErrBudgetExceeded error
 `from`/`to` и `from <= to`, иначе возвращает `*ValidationError`. `GetReportSummary` отменяется через `ctx`: ошибка оборачивает `context.Canceled` или
 `context.DeadlineExceeded` (`errors.Is` работает), а все горутины расчёта и heartbeat завершены к возврату из метода. Транзакция в категории без бюджета добавляется без ограничений.
 
+Отчёт: категории - объединение категорий с расходами за период и категорий с бюджетом (`Budgets.List`), по имени по возрастанию. У категории с бюджетом
+заполнены `Budget` и `PercentOfBudget` (`total/budget*100` в целых центах, `Money.PercentOf`, округление до 2 знаков), у бюджета без расходов `Total` и процент - 0.
+`Total` отчёта - сумма расходов. Пример JSON: `{"category":"еда","total":450,"budget":500,"percent_of_budget":90}`, `{"category":"такси","total":10}`.
+Список бюджетов читается до запуска воркеров; суммы по-прежнему считает горутина на категорию с расходами, с heartbeat и отменой по `ctx`.
+
 ### Фабрика
 
 `ledger.New(ctx)` читает окружение (`DATABASE_URL` или `DB_*`, `REDIS_*`), подключается к PostgreSQL и Redis, проверяя оба соединения (`ctx` доходит
 до `Ping`), пишет в лог `connected to PostgreSQL (...)` и `connected to Redis (...)` и возвращает `(Service, closeFn, error)`. Сервис собран
 как `service.NewCached(service.New(repos, txManager), redis)`. При ошибке возвращается `nil, nil, err`, а уже открытые соединения закрываются.
-`closeFn` закрывает Redis и пул PostgreSQL, повторный вызов безопасен. Миграции фабрика не запускает: схема применяется отдельно (`goose up`).
+`closeFn` закрывает Redis и пул PostgreSQL, повторный вызов безопасен. Миграции фабрика не запускает: схема применяется отдельно (`goose up` или `ledger.Migrate`).
 
 ### Атомарность проверки лимита
 
@@ -179,6 +201,26 @@ var ErrBudgetExceeded error
 пакет целиком не откатывается. Если `ctx` отменён или истёк до обработки всех элементов, возвращаются частичная сводка и ошибка, оборачивающая `ctx.Err()`
 (`errors.Is(err, context.DeadlineExceeded)` работает). Необработанные и прерванные отменой элементы не входят ни в `Accepted`, ни в `Rejected`; элемент, успевший закоммититься, считается принятым.
 Если принята хотя бы одна транзакция (и при частичной сводке с ошибкой `ctx`), кеш-декоратор сбрасывает кеш отчётов, как после `AddTransaction`.
+
+### CSV
+
+`ExportTransactionsCSV(ctx)` берёт `ListTransactions` и пишет `domain.FormatTransactionsCSV`: заголовок `id,date,category,amount,description`, порядок как у
+`ListTransactions`, `date` - `YYYY-MM-DD`, `amount` - `strconv.FormatFloat(v, 'f', -1, 64)`, экранирование `encoding/csv`.
+
+`ImportTransactionsCSV(ctx, data, workers)`:
+
+1. `workers` проверяется так же, как в `ImportTransactions` (от 1 до 32).
+2. `domain.ParseTransactionsCSV` разбирает файл: BOM в начале игнорируется, первая непустая запись - заголовок, колонки по имени без учёта регистра и пробелов
+   (обязательны `date`, `category`, `amount`; `description` и `id` необязательны, `id` игнорируется; лишние колонки игнорируются), пустые строки пропускаются,
+   но нумерация строк файла сохраняется (`csv.Reader.FieldPos`). Ошибки файла - `*ValidationError` с `Field == "file"`: `csv file is empty`,
+   `missing required column "date"`, `duplicate column "amount"`, `invalid csv: ...`, `too many rows: at most 1000 per file` (больше `MaxImportItems` строк данных).
+3. Ошибки строки (`row must have N fields, got M`, `date must be in YYYY-MM-DD format`, `amount must be a number`, затем обычная `Validate`) сразу идут в сводку
+   с `Index` = номер строки файла (заголовок - 1, первая строка данных - 2).
+4. Остальные строки уходят в тот же пул `ImportTransactions` (правило бюджета под блокировкой), а индексы его ошибок переводятся обратно в номера строк.
+5. Итог: `Accepted` - принятые, `Rejected == len(Errors)`, `Errors` отсортированы по строке. При отмене `ctx` - частичная сводка (ошибки разбора в ней есть)
+   и ошибка, оборачивающая `ctx.Err()`, как у `ImportTransactions`.
+
+Значения `date`, `category` и `amount` обрезаются от пробелов, `description` берётся как есть. HTTP-эндпоинтов для CSV пока нет.
 
 ### Контекст и отмена
 
@@ -225,6 +267,11 @@ docker compose exec db createdb -U postgres cashapp_test
 goose -dir migrations postgres "postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" up
 LEDGER_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" go test ./internal/repository/pg ./internal/app -v
 ```
+
+CSV: `domain/csv_test.go` (формат, BOM, заголовок, пустые строки, номера строк, ошибки файла, лимит, round-trip) и `service/csv_test.go`
+(сводка с ошибками разбора, валидации и бюджета по номерам строк, отмена с частичной сводкой). Сброс кеша: `service/cached_invalidate_test.go` на спай-кеше,
+`cache/cache_test.go` на miniredis (хук go-redis проверяет, что вызывается `SCAN`, а не `KEYS`), `app` - на PostgreSQL и miniredis.
+Миграции: `app/migrate_test.go` проверяет идемпотентность на тестовой базе и применяет миграции к временной пустой базе (`CREATE DATABASE`, после теста `DROP`).
 
 Импорт: `service/import_test.go` проверяет успешный путь, отказы, сортировку ошибок, лимит бюджета при 8 параллельных воркерах (повтор 20 раз), отмену посреди импорта
 на заглушке `TxManager`, которая блокируется до `ctx.Done()` (без `time.Sleep`), остановку продюсера и отсутствие утечек горутин; `internal/app` добавляет такой же тест на PostgreSQL.
