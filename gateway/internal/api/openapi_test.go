@@ -105,6 +105,11 @@ func TestOpenAPISecurityMatchesRouter(t *testing.T) {
 				if assert.True(t, ok, "%s: нет ответа 401", key) {
 					assert.Equal(t, []string{"missing or invalid token"}, errorTexts(s.resolve(t, r)), key)
 				}
+				// защищённые маршруты обслуживает ledger за gRPC: его недоступность - 503
+				r, ok = op.Responses["503"]
+				if assert.True(t, ok, "%s: нет ответа 503", key) {
+					assert.Equal(t, []string{"ledger service unavailable"}, errorTexts(s.resolve(t, r)), key)
+				}
 			}
 		}
 	}

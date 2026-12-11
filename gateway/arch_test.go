@@ -27,6 +27,14 @@ var allowedAuthImports = map[string]bool{
 	authModule + "/token":      true,
 }
 
+// allowedLedgerImports - публичные пакеты модуля ledger: доменные типы и интерфейс Service (корневой пакет),
+// gRPC-контракт и клиент. ledger/internal, миграции и команды - нельзя.
+var allowedLedgerImports = map[string]bool{
+	ledgerModule:                   true,
+	ledgerModule + "/api/ledgerv1": true,
+	ledgerModule + "/ledgerclient": true,
+}
+
 // checkGatewayImport - правило зависимостей для одного импорта пакета gateway.
 func checkGatewayImport(imp string) error {
 	for _, f := range forbiddenImports {
@@ -34,8 +42,8 @@ func checkGatewayImport(imp string) error {
 			return fmt.Errorf("импорт хранилища %s запрещён", imp)
 		}
 	}
-	if strings.HasPrefix(imp, ledgerModule+"/") {
-		return fmt.Errorf("%s: из модуля ledger разрешён только %s", imp, ledgerModule)
+	if strings.HasPrefix(imp, ledgerModule+"/") && !allowedLedgerImports[imp] {
+		return fmt.Errorf("%s: из модуля ledger разрешены только %s, %s/api/ledgerv1 и %s/ledgerclient", imp, ledgerModule, ledgerModule, ledgerModule)
 	}
 	if (imp == authModule || strings.HasPrefix(imp, authModule+"/")) && !allowedAuthImports[imp] {
 		return fmt.Errorf("%s: из модуля auth разрешены только %s/api/authv1 и %s/token", imp, authModule, authModule)
@@ -52,6 +60,8 @@ func TestCheckGatewayImport(t *testing.T) {
 		{"github.com/go-chi/chi/v5", true},
 		{"google.golang.org/grpc", true},
 		{"github.com/AndreyQuantum/golang-study-ms/ledger", true},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1", true},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient", true},
 		{"github.com/AndreyQuantum/golang-study-ms/auth/api/authv1", true},
 		{"github.com/AndreyQuantum/golang-study-ms/auth/token", true},
 		{"github.com/AndreyQuantum/golang-study-ms/gateway/api", true},
@@ -61,6 +71,11 @@ func TestCheckGatewayImport(t *testing.T) {
 		{"github.com/redis/go-redis/v9", false},
 		{"github.com/AndreyQuantum/golang-study-ms/ledger/internal/service", false},
 		{"github.com/AndreyQuantum/golang-study-ms/ledger/migrations", false},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcserver", false},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcconv", false},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/cmd/healthcheck", false},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/api", false},
+		{"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclientx", false},
 		{"github.com/AndreyQuantum/golang-study-ms/auth", false},
 		{"github.com/AndreyQuantum/golang-study-ms/auth/internal/service", false},
 		{"github.com/AndreyQuantum/golang-study-ms/auth/migrations", false},
@@ -79,7 +94,8 @@ func TestCheckGatewayImport(t *testing.T) {
 	}
 }
 
-// Gateway знает только публичный пакет ledger и публичные пакеты auth (authv1, token): ни БД, ни Redis, ни internal-пакетов.
+// Gateway знает только публичные пакеты ledger (корневой, ledgerv1, ledgerclient) и auth (authv1, token):
+// ни БД, ни Redis, ни internal-пакетов.
 func TestGatewayDependsOnlyOnLedgerPublicAPI(t *testing.T) {
 	goBin, err := exec.LookPath("go")
 	if err != nil {
