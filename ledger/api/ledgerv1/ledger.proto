@@ -1,0 +1,154 @@
+syntax = "proto3";
+
+// Сервис Ledger: бюджеты, транзакции, отчёт по категориям, пакетный импорт и CSV.
+// Деньги - double (как в домене ledger), даты - строки YYYY-MM-DD.
+package ledger.v1;
+
+option go_package = "github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1;ledgerv1";
+
+// Ошибки, общие для всех методов:
+//   INVALID_ARGUMENT    - ошибка валидации; сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
+//   FAILED_PRECONDITION - "budget exceeded" (транзакция превышает бюджет категории);
+//   DEADLINE_EXCEEDED, CANCELED - истёк дедлайн или вызов отменён;
+//   INTERNAL            - "internal error" (подробности только в логе сервера).
+service LedgerService {
+  // SetBudget создаёт или обновляет бюджет категории.
+  rpc SetBudget(SetBudgetRequest) returns (SetBudgetResponse);
+  // ListBudgets - бюджеты по категориям.
+  rpc ListBudgets(ListBudgetsRequest) returns (ListBudgetsResponse);
+  // AddTransaction добавляет транзакцию с проверкой бюджета категории.
+  rpc AddTransaction(AddTransactionRequest) returns (AddTransactionResponse);
+  // ListTransactions - все транзакции, новые сверху.
+  rpc ListTransactions(ListTransactionsRequest) returns (ListTransactionsResponse);
+  // GetReportSummary - суммы по категориям за интервал [from, to] с процентом от бюджета.
+  rpc GetReportSummary(GetReportSummaryRequest) returns (GetReportSummaryResponse);
+  // ImportTransactions добавляет пакет транзакций пулом воркеров. Отказы по элементам - в сводке.
+  // Если истёк soft_timeout_ms, ответ - обычный, со сводкой обработанного и interrupted = true.
+  rpc ImportTransactions(ImportTransactionsRequest) returns (ImportTransactionsResponse);
+  // ExportTransactionsCSV - все транзакции в CSV (id,date,category,amount,description).
+  rpc ExportTransactionsCSV(ExportTransactionsCSVRequest) returns (ExportTransactionsCSVResponse);
+  // ImportTransactionsCSV импортирует CSV-файл. Ошибки файла - INVALID_ARGUMENT с полем "file",
+  // ошибки строк - в сводке (index = номер строки файла, заголовок - строка 1). Мягкий дедлайн - как у ImportTransactions.
+  rpc ImportTransactionsCSV(ImportTransactionsCSVRequest) returns (ImportTransactionsCSVResponse);
+}
+
+message Budget {
+  string category = 1;
+  double limit = 2;
+}
+
+message Transaction {
+  int64 id = 1;
+  double amount = 2;
+  string category = 3;
+  string description = 4;
+  // YYYY-MM-DD; пустая строка - дата не задана (ошибка валидации "date must be set").
+  string date = 5;
+}
+
+message SetBudgetRequest {
+  Budget budget = 1;
+}
+
+message SetBudgetResponse {}
+
+message ListBudgetsRequest {}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+}
+
+message AddTransactionRequest {
+  Transaction transaction = 1;
+}
+
+message AddTransactionResponse {
+  Transaction transaction = 1;
+}
+
+message ListTransactionsRequest {}
+
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1;
+}
+
+message GetReportSummaryRequest {
+  // YYYY-MM-DD; пустая строка - граница не задана (ошибка валидации).
+  string from = 1;
+  string to = 2;
+}
+
+message CategoryTotal {
+  string category = 1;
+  double total = 2;
+  // Только у категорий с бюджетом.
+  optional double budget = 3;
+  optional double percent_of_budget = 4;
+}
+
+message GetReportSummaryResponse {
+  string from = 1;
+  string to = 2;
+  double total = 3;
+  repeated CategoryTotal categories = 4;
+}
+
+// Вид отказа по элементу импорта: по нему клиент восстанавливает доменную ошибку.
+enum ImportErrorKind {
+  IMPORT_ERROR_KIND_UNSPECIFIED = 0;
+  // Ошибка валидации или разбора: field и message.
+  IMPORT_ERROR_KIND_VALIDATION = 1;
+  // Превышен бюджет категории.
+  IMPORT_ERROR_KIND_BUDGET_EXCEEDED = 2;
+  // Прочая ошибка; message = "internal error", подробности в логе сервера.
+  IMPORT_ERROR_KIND_OTHER = 3;
+}
+
+message ImportError {
+  // Позиция в исходном массиве (ImportTransactions) или номер строки файла (ImportTransactionsCSV).
+  int64 index = 1;
+  string message = 2;
+  ImportErrorKind kind = 3;
+  // Поле ошибки валидации (amount, date, category, row, ...).
+  string field = 4;
+}
+
+message ImportSummary {
+  int64 accepted = 1;
+  int64 rejected = 2;
+  // Отсортированы по index.
+  repeated ImportError errors = 3;
+  // true - импорт прерван мягким дедлайном или отменой: сводка частичная.
+  bool interrupted = 4;
+  // Причина прерывания: "deadline exceeded" или "canceled".
+  string reason = 5;
+}
+
+message ImportTransactionsRequest {
+  repeated Transaction transactions = 1;
+  // 1..32.
+  int32 workers = 2;
+  // Мягкий дедлайн импорта в миллисекундах (0 - нет). Клиент ставит его чуть меньше своего дедлайна,
+  // чтобы при таймауте успеть получить частичную сводку.
+  int64 soft_timeout_ms = 3;
+}
+
+message ImportTransactionsResponse {
+  ImportSummary summary = 1;
+}
+
+message ExportTransactionsCSVRequest {}
+
+message ExportTransactionsCSVResponse {
+  bytes data = 1;
+}
+
+message ImportTransactionsCSVRequest {
+  bytes data = 1;
+  int32 workers = 2;
+  int64 soft_timeout_ms = 3;
+}
+
+message ImportTransactionsCSVResponse {
+  ImportSummary summary = 1;
+}
