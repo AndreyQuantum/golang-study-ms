@@ -24,9 +24,25 @@ func TestSwaggerRoutes(t *testing.T) {
 		assert.Equal(t, "text/html; charset=utf-8", rec.Header().Get("Content-Type"))
 		body := rec.Body.String()
 		assert.Contains(t, body, `<div id="swagger-ui"></div>`)
-		assert.Contains(t, body, `https://unpkg.com/swagger-ui-dist@5/swagger-ui.css`)
-		assert.Contains(t, body, `https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js`)
+		assert.Contains(t, body, `href="./swagger-ui.css"`)
+		assert.Contains(t, body, `src="./swagger-ui-bundle.js"`)
+		assert.NotContains(t, body, "http://")
+		assert.NotContains(t, body, "https://", "страница не должна ссылаться на внешние ресурсы (CDN)")
 		assert.Contains(t, body, `url: "./openapi.yaml"`)
+	})
+
+	t.Run("static", func(t *testing.T) {
+		for name, wantType := range map[string]string{
+			"swagger-ui.css":                  "text/css",
+			"swagger-ui-bundle.js":            "text/javascript",
+			"swagger-ui-standalone-preset.js": "text/javascript",
+			"favicon-32x32.png":               "image/png",
+		} {
+			rec := do(t, &fakeService{}, http.MethodGet, "/swagger/"+name, "")
+			require.Equal(t, http.StatusOK, rec.Code, name)
+			assert.Contains(t, rec.Header().Get("Content-Type"), wantType, name)
+			assert.NotEmpty(t, rec.Body.Bytes(), name)
+		}
 	})
 
 	t.Run("redirect", func(t *testing.T) {
