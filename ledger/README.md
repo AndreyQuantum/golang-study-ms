@@ -1,9 +1,16 @@
 # Ledger
 
-Учёт транзакций и бюджетов по категориям. Данные хранятся в PostgreSQL, отчёты и список бюджетов кешируются в Redis на 30 секунд.
-Код разложен по слоям (domain, repository, service, app), корневой пакет `ledger` - тонкая публичная точка входа, которую импортирует `gateway`;
-демо-программа лежит в `cmd/ledger`. Глобального состояния нет: сервис создаёт фабрика `ledger.New(ctx)` (PostgreSQL и Redis)
-или `ledger.NewInMemory()` (память, для тестов и демо).
+Учёт транзакций и бюджетов по категориям - отдельный gRPC-сервис `ledger.v1.LedgerService` (`cmd/ledger`, порт 50051). Данные хранятся в PostgreSQL,
+отчёты и список бюджетов кешируются в Redis на 30 секунд. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
+(`internal/grpcserver`, `internal/grpcconv`). Наружу модуль отдаёт три публичных пакета: корневой `ledger` (интерфейс `Service`, типы, фабрики),
+контракт `api/ledgerv1` (proto и сгенерированный код) и gRPC-клиент `ledgerclient`, которым пользуется `gateway`. Глобального состояния нет:
+сервис создаёт фабрика `ledger.New(ctx)` (PostgreSQL и Redis) или `ledger.NewInMemory()` (память, для тестов).
+
+| Программа | Что делает |
+|-----------|------------|
+| `cmd/ledger` | gRPC-сервер: `ledger.v1.LedgerService`, `grpc.health.v1.Health`, reflection; `-migrate` применяет миграции до старта |
+| `cmd/healthcheck` | проверка `grpc.health.v1` для healthcheck контейнеров ledger и auth: код выхода 0 - `SERVING` |
+| `cmd/demo` | демо-программа ранних ДЗ: работает с PostgreSQL и Redis напрямую через `ledger.New`, без gRPC |
 
 ## PostgreSQL и Redis
 
@@ -20,7 +27,9 @@ docker run -d --name cashapp-postgres -e POSTGRES_USER=postgres -e POSTGRES_PASS
 docker run -d --name cashapp-redis -p 6379:6379 redis:7-alpine
 ```
 
-Образ демо-программы собирается из корня репозитория: `docker build -f ledger/Dockerfile -t cashapp-ledger .` (подробности - в разделе [Docker](../README.md#docker) корневого README).
+Образ gRPC-сервера собирается из корня репозитория: `docker build -f ledger/Dockerfile -t cashapp-ledger .`. В образе два бинаря: `/app/ledger`
+(`ENTRYPOINT`, в compose запускается с `-migrate`) и `/app/healthcheck` (`HEALTHCHECK`), порт 50051. Подробности - в разделе
+[Образы и проверка стенда](../README.md#образы-и-проверка-стенда) корневого README.
 
 ## Миграции
 
@@ -39,12 +48,14 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 `ledger.Migrate(ctx)`: DSN берётся из того же окружения, что у `ledger.New` (`DATABASE_URL` или `DB_*`), миграции применяет библиотека goose
 (`internal/app/migrate.go`: Provider API, диалект postgres, стандартная таблица `goose_db_version`, advisory-блокировка на время миграции).
 Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 2)` и ничего не меняет.
-`ledger.New` миграции не запускает.
+`ledger.New` миграции не запускает. Сервер `cmd/ledger` с флагом `-migrate` вызывает `ledger.Migrate` до того, как начать слушать порт (так стартует ledger в compose);
+без флага схема должна быть уже применена.
 
 ## Переменные окружения
 
 | Переменная       | По умолчанию | Описание                                                       |
 |------------------|--------------|----------------------------------------------------------------|
+| `LEDGER_GRPC_ADDR` | `:50051`   | адрес gRPC-сервера `cmd/ledger`                                |
 | `DATABASE_URL`   | —            | полный DSN PostgreSQL, приоритетнее `DB_*`                     |
 | `DB_HOST`        | `localhost`  | хост PostgreSQL                                                |
 | `DB_PORT`        | `5432`       | порт PostgreSQL                                                |
@@ -57,22 +68,75 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 
 ## Запуск
 
-Порядок: поднять PostgreSQL и Redis, применить миграции (`goose up`), запустить ledger, затем gateway.
+Порядок: поднять PostgreSQL и Redis, запустить ledger с `-migrate` (или применить миграции `goose up` заранее), затем gateway.
 
 ```sh
 cd ledger
-go run ./cmd/ledger -seed budgets.json -demo
+go run ./cmd/ledger -migrate
+# migrations: ...
+# ledger gRPC listening on [::]:50051
 ```
 
-Флаги:
+Сервер подключается к PostgreSQL и Redis (`ledger.New`), регистрирует `LedgerService`, health (статус `SERVING` для `""` и для `ledger.v1.LedgerService`)
+и reflection. Если подключиться не удалось, процесс завершается с ошибкой: проверьте, запущены ли PostgreSQL и Redis и верны ли `DATABASE_URL`/`REDIS_*`.
+SIGINT или SIGTERM: health переходит в `NOT_SERVING`, `GracefulStop` дожидается текущих вызовов (не дольше 10 секунд, затем `Stop`), закрываются
+соединения с базой и Redis, в лог пишется `ledger stopped`.
+
+Проверка живости:
+
+```sh
+go run ./cmd/healthcheck -addr localhost:50051     # код выхода 0 - SERVING
+```
+
+Демо-программа ранних ДЗ (без gRPC, сразу с базой):
+
+```sh
+go run ./cmd/demo -seed budgets.json -demo
+```
 
 - `-seed budgets.json` — загрузить бюджеты из JSON-файла в базу через `Service.SetBudget`;
 - `-demo` — добавить несколько тестовых транзакций за текущий месяц (в пределах лимита, сверх лимита, без бюджета, невалидную).
 
-Программа показывает `CheckValid` на разных типах (без БД), подключается к PostgreSQL и Redis (`ledger.New`), печатает бюджеты,
-транзакции и отчёт за текущий месяц. Отчёт запрашивается дважды: в логе первый запрос даёт `cache miss`, второй — `cache hit`.
-Если подключиться не удалось, программа завершается с подсказкой: проверить, запущены ли PostgreSQL и Redis, верны ли
-`DATABASE_URL`/`REDIS_*` и применены ли миграции.
+Демо показывает `CheckValid` на разных типах (без БД), печатает бюджеты, транзакции и отчёт за текущий месяц. Отчёт запрашивается дважды:
+в логе первый запрос даёт `cache miss`, второй — `cache hit`.
+
+## gRPC
+
+Контракт - [api/ledgerv1/ledger.proto](api/ledgerv1/ledger.proto), пакет `ledger.v1`. Методы один в один повторяют `ledger.Service`
+(это проверяет тест `api/ledgerv1/contract_test.go`): `SetBudget`, `ListBudgets`, `AddTransaction`, `ListTransactions`, `GetReportSummary`,
+`ImportTransactions`, `ExportTransactionsCSV`, `ImportTransactionsCSV`. Деньги - `double`, даты - строки `YYYY-MM-DD`, CSV - `bytes`,
+`budget` и `percent_of_budget` в отчёте - `optional double`. Код генерируется `go generate ./api/ledgerv1` (`protoc`, `protoc-gen-go`, `protoc-gen-go-grpc`).
+
+Сервер (`internal/grpcserver`) переводит сообщения в доменные типы (`internal/grpcconv`), вызывает `ledger.Service` и переводит ошибки в коды:
+
+| Ошибка сервиса | Код gRPC | Сообщение |
+|----------------|----------|-----------|
+| `*ValidationError` (в том числе неверная дата в запросе) | `INVALID_ARGUMENT` | текст ошибки; поле - в деталях `google.rpc.BadRequest` |
+| `ErrBudgetExceeded` | `FAILED_PRECONDITION` | `budget exceeded` |
+| `context.DeadlineExceeded` / `context.Canceled` | `DEADLINE_EXCEEDED` / `CANCELED` | |
+| остальное | `INTERNAL` | `internal error`; подробности только в логе ledger |
+
+Импорт (`ImportTransactions`, `ImportTransactionsCSV`) отвечает сводкой: `accepted`, `rejected`, ошибки с `index` (позиция в массиве или номер строки CSV),
+`message`, видом `kind` (`VALIDATION`, `BUDGET_EXCEEDED`, `OTHER`) и полем `field`. Неверная дата одного элемента - отказ этого элемента, а не всего вызова.
+
+**Частичная сводка.** Ответ после дедлайна вызова до клиента не дойдёт, поэтому в запросе импорта есть мягкий дедлайн `soft_timeout_ms`. Сервер прерывает
+импорт по нему (или по отмене вызова) и возвращает обычный ответ: сводку обработанного, `interrupted = true` и `reason` (`deadline exceeded` или `canceled`).
+Принятые элементы остаются в базе, кеш отчётов сбрасывается.
+
+**Клиент** `ledgerclient.New(conn grpc.ClientConnInterface) ledger.Service` - та же абстракция поверх gRPC. Он восстанавливает доменные ошибки
+(`*ledger.ValidationError` с полем, `ledger.ErrBudgetExceeded`, `context.DeadlineExceeded`, `context.Canceled`), а `UNAVAILABLE` оборачивает
+в `ledgerclient.ErrUnavailable` (gateway отвечает 503). В импорт он передаёт `soft_timeout_ms` - 90% оставшегося до дедлайна времени (не меньше 20 мс),
+а прерванную сводку возвращает вместе с ошибкой, оборачивающей `context.DeadlineExceeded`, - как сервис в процессе.
+
+```sh
+grpcurl -plaintext localhost:50051 list
+grpcurl -plaintext -d '{"budget":{"category":"еда","limit":500}}' localhost:50051 ledger.v1.LedgerService/SetBudget
+grpcurl -plaintext -d '{"transaction":{"amount":0,"category":"еда","date":"2025-09-10"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
+# ERROR: Code: InvalidArgument  Message: amount must be positive  (+ details: google.rpc.BadRequest, field "amount")
+grpcurl -plaintext -d '{"transactions":[{"amount":10,"category":"еда","date":"2025-09-12"},{"amount":1,"category":"еда","date":"12.09.2025"}],"workers":2}' \
+  localhost:50051 ledger.v1.LedgerService/ImportTransactions
+# {"summary": {"accepted": "1", "rejected": "1", "errors": [{"index": "1", "message": "date must be in YYYY-MM-DD format", "kind": "IMPORT_ERROR_KIND_VALIDATION", "field": "date"}]}}
+```
 
 ## Кеш
 
@@ -87,13 +151,16 @@ go run ./cmd/ledger -seed budgets.json -demo
 начатый до записи и сохранённый после сброса, проживёт в кеше до конца TTL.
 
 Ошибки Redis только логируются, запрос выполняется напрямую через PostgreSQL. Если отчёта в кеше нет, он считается конкурентно:
-список категорий (`SELECT DISTINCT`), затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных запросов); подробности в
-[корневом README](../README.md#отчёт-по-категориям). Отменённый расчёт (таймаут, отключение клиента) в кеш не пишется.
+список категорий (`SELECT DISTINCT`), затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных запросов); подробности - в разделе
+[Отчёт](#отчёт). Отменённый расчёт (таймаут, отключение клиента) в кеш не пишется.
 
 ## Слои и зависимости
 
 ```
-gateway ──> ledger (публичный пакет: алиасы типов, Service, New, NewInMemory)
+gateway ──> ledgerclient ──> api/ledgerv1 (proto)  ── gRPC ──>  cmd/ledger ──> internal/grpcserver ──> ledger.Service
+   │            │                                                                    │
+   │            └──> internal/grpcconv <─────────────────────────────────────────────┘   перевод типов proto <-> domain
+   └──> ledger (публичный пакет: алиасы типов, Service, New, NewInMemory, Migrate)
                 │
                 ▼
            internal/app        фабрика: окружение, подключение, сборка
@@ -111,6 +178,8 @@ gateway ──> ledger (публичный пакет: алиасы типов, 
 - `internal/service` - вся бизнес-логика. Знает только интерфейсы domain: ни `database/sql`, ни pgx, ни Redis, ни конкретные репозитории.
 - `internal/app` - единственное место, где собирают всё вместе и знают про `internal/db` и `internal/cache`.
 - Корневой пакет `ledger` зависит от `domain`, `service` и `app`.
+- Транспорт: `internal/grpcserver` и `internal/grpcconv` не знают про хранилище и `app` (работают с `ledger.Service` и domain),
+  `ledgerclient` не знает про хранилище, `app`, `service` и сервер, `api/ledgerv1` не импортирует пакеты модуля; domain, service и корневой пакет не знают про gRPC.
 - `migrations` импортирует только `embed`; встроенные миграции и библиотеку goose подключает только `app` (это тоже проверяет `arch_test.go`).
 
 Каталог `internal` закрыт для других модулей, а `gateway` - отдельный модуль (`replace => ../ledger`), поэтому он не может импортировать
@@ -155,10 +224,38 @@ var ErrBudgetExceeded error
 `from`/`to` и `from <= to`, иначе возвращает `*ValidationError`. `GetReportSummary` отменяется через `ctx`: ошибка оборачивает `context.Canceled` или
 `context.DeadlineExceeded` (`errors.Is` работает), а все горутины расчёта и heartbeat завершены к возврату из метода. Транзакция в категории без бюджета добавляется без ограничений.
 
-Отчёт: категории - объединение категорий с расходами за период и категорий с бюджетом (`Budgets.List`), по имени по возрастанию. У категории с бюджетом
-заполнены `Budget` и `PercentOfBudget` (`total/budget*100` в целых центах, `Money.PercentOf`, округление до 2 знаков), у бюджета без расходов `Total` и процент - 0.
-`Total` отчёта - сумма расходов. Пример JSON: `{"category":"еда","total":450,"budget":500,"percent_of_budget":90}`, `{"category":"такси","total":10}`.
-Список бюджетов читается до запуска воркеров; суммы по-прежнему считает горутина на категорию с расходами, с heartbeat и отменой по `ctx`.
+### Отчёт
+
+```json
+{"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[
+  {"category":"еда","total":450,"budget":500,"percent_of_budget":90},
+  {"category":"кино","total":0,"budget":100,"percent_of_budget":0},
+  {"category":"такси","total":10}]}
+```
+
+Категории - объединение категорий с расходами за период и категорий с бюджетом, по имени по возрастанию. `budget` и `percent_of_budget` есть только у категорий
+с бюджетом (поля - указатели `*float64`, поэтому `0` не пропадает из JSON); у бюджета без расходов `total` и процент равны 0. Процент = `total / budget * 100`,
+считается в целых центах (`Money.PercentOf`) и округляется до 2 знаков, перерасход даёт больше 100. `total` - сумма расходов за период. Gateway отдаёт отчёт
+в HTTP в том же формате, через gRPC поля `budget` и `percent_of_budget` идут как `optional double`.
+
+Если отчёта нет в кеше, он считается конкурентно (HW9):
+
+1. Репозиторий отдаёт список категорий, по которым есть расходы за интервал (`SELECT DISTINCT category ... ORDER BY category`), и список бюджетов (`Budgets.List`); оба читаются до запуска воркеров.
+2. Для каждой категории запускается своя горутина: она считает сумму за период (`SumByCategoryBetween`). Работа координируется через `sync.WaitGroup`.
+   Каждая горутина пишет результат в свой слот заранее выделенного среза, общего `map` и мьютекса нет; после `Wait` результаты сводятся в ответ.
+   Одновременно к БД идёт не больше 8 запросов (горутина берёт слот семафора до запроса), чтобы пул соединений не исчерпывался при сотнях категорий.
+3. Отмена `ctx` (таймаут или отключение клиента) останавливает воркеров: они проверяют контекст до работы, а запросы к БД идут с `ctx`
+   (`QueryContext`/`QueryRowContext`), поэтому pgx при отмене прерывает запрос и на стороне PostgreSQL: закрывает соединение и шлёт серверу запрос отмены (`CancelRequest`).
+   Первая ошибка воркера отменяет остальных. Метод возвращает ошибку, оборачивающую причину (`errors.Is(err, context.DeadlineExceeded)` работает),
+   а отменённый отчёт в кеш не пишется. Все горутины расчёта завершены к возврату из метода.
+4. Пока идёт расчёт, фоновая горутина на `time.Ticker` раз в 400 мс пишет в лог `report: calculating 2025-09-01..2025-09-30`.
+   В конце, при любом исходе, тикер останавливается и пишется `report: heartbeat stopped`; при отмене рядом пишется `report: calculation aborted: context deadline exceeded`.
+   Метод дожидается завершения этой горутины до возврата, поэтому ни одна горутина не переживает вызов.
+
+Суммы категорий считаются отдельными запросами, а не одним снимком: расход, добавленный во время расчёта, может попасть в одну категорию и не попасть в другую.
+Для отчёта с кешем на 30 секунд это допустимо.
+
+После расчёта категории с расходами и категории с бюджетом сводятся в один список (бюджет без расходов не требует запроса к БД).
 
 ### Фабрика
 
@@ -220,12 +317,14 @@ var ErrBudgetExceeded error
 5. Итог: `Accepted` - принятые, `Rejected == len(Errors)`, `Errors` отсортированы по строке. При отмене `ctx` - частичная сводка (ошибки разбора в ней есть)
    и ошибка, оборачивающая `ctx.Err()`, как у `ImportTransactions`.
 
-Значения `date`, `category` и `amount` обрезаются от пробелов, `description` берётся как есть. HTTP-эндпоинтов для CSV пока нет.
+Значения `date`, `category` и `amount` обрезаются от пробелов, `description` берётся как есть. В HTTP CSV доступен через gateway:
+`POST /api/transactions/import` и `GET /api/transactions/export.csv`.
 
 ### Контекст и отмена
 
-Gateway передаёт во все методы сервиса контекст запроса (`r.Context()`) с дедлайном от middleware `Timeout` (по умолчанию 2 секунды, `REQUEST_TIMEOUT`).
-Отключение клиента или истёкший дедлайн отменяют работу с БД, а gateway отвечает 504. Все обращения к БД в `internal/repository/pg` идут через `QueryContext`,
+Gateway передаёт во все методы сервиса контекст запроса (`r.Context()`) с дедлайном от middleware `Timeout` (по умолчанию 2 секунды, `REQUEST_TIMEOUT`);
+`ledgerclient` передаёт этот дедлайн в gRPC-вызов, а сервер ledger получает его в `ctx` метода. Отключение клиента или истёкший дедлайн отменяют работу с БД,
+а gateway отвечает 504. Все обращения к БД в `internal/repository/pg` идут через `QueryContext`,
 `QueryRowContext`, `ExecContext` и `BeginTx`; тест `TestNoNonContextDBCalls` в `arch_test.go` не даёт добавить вызов без `ctx`. pgx при отмене
 закрывает соединение и шлёт PostgreSQL запрос отмены (`CancelRequest`), поэтому запущенный запрос прерывается, а не ждёт блокировку:
 это проверяет `TestReportQueriesCancelMidQuery` (запрос ждёт `LOCK TABLE`, после дедлайна в `pg_stat_activity` его нет). Отмена в середине транзакции откатывает её,
@@ -254,8 +353,16 @@ Gateway передаёт во все методы сервиса контекс�
 
 ```sh
 cd ledger
-go test ./... -cover
+go test -race ./...
+go test ./... -coverprofile=cover.out && go tool cover -func=cover.out | tail -1
 ```
+
+gRPC: `internal/grpcserver` тестируется на `bufconn` с fake-сервисом (все методы, таблица кодов ошибок с полем валидации, частичная сводка по
+`soft_timeout_ms`, health, reflection, graceful stop); `internal/grpcconv` - табличные тесты перевода типов. Контрактный тест
+`ledgerclient/contract_test.go` гоняет одни и те же сценарии (бюджеты, превышение, валидация, отчёт с процентом и пустой отчёт, bulk и его лимиты,
+импорт и экспорт CSV, ошибки файла, отменённый `ctx`) против `ledger.NewInMemory()` и против `ledgerclient.New` поверх gRPC-сервера на том же сервисе:
+результаты обоих должны совпасть с ожидаемыми. `ledgerclient/client_test.go` проверяет частичную сводку по таймауту (обе реализации отдают одно и то же)
+и `ErrUnavailable` у всех методов при недоступном сервере. `cmd/ledger`, `cmd/healthcheck` и `cmd/demo` тоже покрыты тестами.
 
 Юнит-тесты сервиса работают на `internal/repository/memory` и spy-обёртке, репозитории memory и pg проходят один и тот же контракт-тест
 (`internal/repository/repotest`). Интеграционные тесты `internal/repository/pg` и `internal/app` пропускаются, пока не задана `LEDGER_TEST_DATABASE_URL`.
