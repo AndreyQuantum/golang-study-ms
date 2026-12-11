@@ -15,7 +15,8 @@ const DefaultRequestTimeout = 2 * time.Second
 
 type routerConfig struct {
 	timeout    time.Duration
-	authClient authv1.AuthServiceClient // nil - аутентификация выключена
+	authOn     bool // задана WithAuth
+	authClient authv1.AuthServiceClient
 	jwtSecret  []byte
 }
 
@@ -36,8 +37,10 @@ func WithTimeout(d time.Duration) RouterOption {
 //
 // Без этой опции маршрутов /api/auth нет и токен не проверяется: так работают юнит-тесты, которые собирают
 // роутер вызовом NewRouter(svc). Gateway (main.go) передаёт WithAuth всегда.
+// nil-клиент - ошибка конфигурации, NewRouter паникует; пустой секрет не отключает проверку (любой токен - 401).
 func WithAuth(client authv1.AuthServiceClient, jwtSecret []byte) RouterOption {
 	return func(c *routerConfig) {
+		c.authOn = true
 		c.authClient = client
 		c.jwtSecret = append([]byte(nil), jwtSecret...)
 	}
@@ -49,6 +52,9 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	cfg := routerConfig{timeout: DefaultRequestTimeout}
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.authOn && cfg.authClient == nil {
+		panic("api: WithAuth: nil AuthServiceClient")
 	}
 	h := NewHandler(svc)
 	r := chi.NewRouter()
@@ -71,19 +77,24 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	r.Get("/swagger/openapi.yaml", swaggerSpec)
 
 	r.Route("/api", func(r chi.Router) {
-		if cfg.authClient != nil {
+		if cfg.authOn {
 			ah := &authHandler{client: cfg.authClient}
 			r.Post("/auth/register", ah.register)
 			r.Post("/auth/login", ah.login)
 		}
-		r.Post("/transactions", h.createTransaction)
-		r.Post("/transactions/bulk", h.bulkImport)
-		r.Post("/transactions/import", h.importCSV)
-		r.Get("/transactions/export.csv", h.exportCSV)
-		r.Get("/transactions", h.listTransactions)
-		r.Post("/budgets", h.createBudget)
-		r.Get("/budgets", h.listBudgets)
-		r.Get("/reports/summary", h.reportSummary)
+		r.Group(func(r chi.Router) {
+			if cfg.authOn {
+				r.Use(RequireJWT(cfg.jwtSecret))
+			}
+			r.Post("/transactions", h.createTransaction)
+			r.Post("/transactions/bulk", h.bulkImport)
+			r.Post("/transactions/import", h.importCSV)
+			r.Get("/transactions/export.csv", h.exportCSV)
+			r.Get("/transactions", h.listTransactions)
+			r.Post("/budgets", h.createBudget)
+			r.Get("/budgets", h.listBudgets)
+			r.Get("/reports/summary", h.reportSummary)
+		})
 	})
 	return r
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -127,4 +128,22 @@ func doWith(t *testing.T, h http.Handler, method, path, body, authorization stri
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+var (
+	registerOK = authv1.RegisterResponse{UserId: 1, Email: "user@example.com"}
+	loginOK    = authv1.LoginResponse{AccessToken: "t", TokenType: "Bearer", ExpiresIn: 86400}
+)
+
+// routeSet - все маршруты роутера в виде "METHOD /path" (обход chi.Walk).
+func routeSet(t *testing.T, h http.Handler) map[string]bool {
+	t.Helper()
+	routes, ok := h.(chi.Routes)
+	require.True(t, ok, "NewRouter возвращает chi.Routes")
+	set := map[string]bool{}
+	require.NoError(t, chi.Walk(routes, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		set[method+" "+route] = true
+		return nil
+	}))
+	return set
 }
