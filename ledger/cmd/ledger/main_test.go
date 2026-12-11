@@ -15,6 +15,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
 )
 
@@ -65,7 +66,7 @@ func (r *recorder) deps() deps {
 			if r.newErr != nil {
 				return nil, nil, r.newErr
 			}
-			return ledger.NewInMemory(), func() error { r.step("close"); return nil }, nil
+			return ledgertest.NewInMemory(), func() error { r.step("close"); return nil }, nil
 		},
 	}
 }

@@ -1,4 +1,4 @@
-// Package migrations встраивает SQL-миграции goose в бинарь: их применяет ledger.Migrate (internal/app),
+// Package migrations встраивает SQL-миграции goose в бинарь: их применяет ledgerapp.Migrate (internal/app),
 // а те же файлы на диске по-прежнему подходят для goose CLI (goose -dir ./ledger/migrations ...).
 package migrations
 

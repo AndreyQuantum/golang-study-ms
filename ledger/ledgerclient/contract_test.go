@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcserver"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
@@ -42,8 +43,8 @@ var implementations = []struct {
 	name string
 	new  func(t *testing.T) ledger.Service
 }{
-	{"in-process", func(*testing.T) ledger.Service { return ledger.NewInMemory() }},
-	{"grpc", func(t *testing.T) ledger.Service { return ledgerclient.New(dial(t, ledger.NewInMemory())) }},
+	{"in-process", func(*testing.T) ledger.Service { return ledgertest.NewInMemory() }},
+	{"grpc", func(t *testing.T) ledger.Service { return ledgerclient.New(dial(t, ledgertest.NewInMemory())) }},
 }
 
 // outcome - ошибка в виде, по которому её различает gateway.

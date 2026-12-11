@@ -1,7 +1,7 @@
 // Package ledgerclient - клиент gRPC-сервиса Ledger (ledger.v1.LedgerService), реализующий ledger.Service.
 //
-// Gateway работает с интерфейсом ledger.Service и не знает, где живёт сервис: в том же процессе (ledger.New,
-// ledger.NewInMemory) или за gRPC (ledgerclient.New). Поэтому адаптер возвращает те же ошибки, что и сервис в процессе:
+// Gateway работает с интерфейсом ledger.Service и не знает, где живёт сервис: в том же процессе (ledgerapp.New,
+// ledgertest.NewInMemory) или за gRPC (ledgerclient.New). Поэтому адаптер возвращает те же ошибки, что и сервис в процессе:
 //
 //   - INVALID_ARGUMENT    - *ledger.ValidationError с полем из деталей google.rpc.BadRequest и тем же текстом;
 //   - FAILED_PRECONDITION - ledger.ErrBudgetExceeded;

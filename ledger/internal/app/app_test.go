@@ -44,32 +44,6 @@ func integrationEnv(t *testing.T) (*sql.DB, *miniredis.Miniredis) {
 	return pool, mr
 }
 
-func TestNewInMemory(t *testing.T) {
-	svc := NewInMemory()
-	ctx := context.Background()
-
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
-	_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 60, Category: "food", Date: testDate})
-	require.NoError(t, err)
-	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "food", Date: testDate})
-	assert.ErrorIs(t, err, domain.ErrBudgetExceeded)
-
-	budgets, err := svc.ListBudgets(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{Category: "food", Limit: 100}}, budgets)
-	txs, err := svc.ListTransactions(ctx)
-	require.NoError(t, err)
-	assert.Len(t, txs, 1)
-}
-
-func TestNewInMemoryIsolated(t *testing.T) {
-	a, b := NewInMemory(), NewInMemory()
-	require.NoError(t, a.SetBudget(context.Background(), domain.Budget{Category: "x", Limit: 1}))
-	got, err := b.ListBudgets(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, got)
-}
-
 func TestNewBadDatabase(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:y@127.0.0.1:1/z?sslmode=disable")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -1,8 +1,8 @@
 // Команда ledger - gRPC-сервис Ledger (ledger.v1.LedgerService): бюджеты, транзакции, отчёт, пакетный импорт и CSV.
 //
-// Сервис собирается фабрикой ledger.New: PostgreSQL (DATABASE_URL или DB_*) и Redis (REDIS_ADDR, REDIS_DB, REDIS_PASSWORD),
+// Сервис собирается фабрикой ledgerapp.New: PostgreSQL (DATABASE_URL или DB_*) и Redis (REDIS_ADDR, REDIS_DB, REDIS_PASSWORD),
 // поэтому логи кеша отчёта (cache hit / cache miss) пишет этот процесс. Адрес gRPC - LEDGER_GRPC_ADDR (по умолчанию :50051).
-// Флаг -migrate применяет встроенные миграции (ledger.Migrate) перед стартом. Кроме LedgerService сервер отдаёт
+// Флаг -migrate применяет встроенные миграции (ledgerapp.Migrate) перед стартом. Кроме LedgerService сервер отдаёт
 // grpc.health.v1 (SERVING) и reflection (для grpcurl). SIGINT/SIGTERM останавливают сервер штатно: health переходит
 // в NOT_SERVING, текущие вызовы дорабатывают (GracefulStop, не дольше shutdownTimeout), соединения закрываются.
 package main
@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcserver"
 )
 
@@ -41,7 +42,7 @@ type deps struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Args[1:], os.Getenv, deps{migrate: ledger.Migrate, newService: ledger.New}, nil)
+	err := run(ctx, os.Args[1:], os.Getenv, deps{migrate: ledgerapp.Migrate, newService: ledgerapp.New}, nil)
 	stop()
 	if errors.Is(err, flag.ErrHelp) {
 		return

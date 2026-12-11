@@ -11,7 +11,6 @@ import (
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/cache"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/db"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/memory"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/pg"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/service"
 )
@@ -51,10 +50,4 @@ func New(ctx context.Context) (service.Service, func() error, error) {
 		return err
 	}
 	return svc, closeFn, nil
-}
-
-// NewInMemory собирает сервис на репозиториях в памяти, без кеша: для тестов и демо без БД.
-func NewInMemory() service.Service {
-	st := memory.New()
-	return service.New(st.Repos(), st)
 }

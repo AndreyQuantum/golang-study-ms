@@ -12,13 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 )
 
 const jsonCT = "application/json; charset=utf-8"
 
 func newService(t *testing.T) ledger.Service {
 	t.Helper()
-	return ledger.NewInMemory()
+	return ledgertest.NewInMemory()
 }
 
 func do(t *testing.T, svc ledger.Service, method, path, body string) *httptest.ResponseRecorder {

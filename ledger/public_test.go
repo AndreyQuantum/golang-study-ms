@@ -1,9 +1,12 @@
 package ledger_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,11 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 )
 
 var svcDate = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 
-var _ ledger.Service = ledger.NewInMemory()
+var _ ledger.Service = ledgertest.NewInMemory()
 
 func svcTransactions(t *testing.T, svc ledger.Service) []ledger.Transaction {
 	t.Helper()
@@ -36,7 +41,7 @@ func TestServiceBudgetFlow(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("exceeded", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 5000}))
 		_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 3000, Category: "еда", Date: svcDate})
 		require.NoError(t, err)
@@ -48,7 +53,7 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("exactly at limit", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 5000}))
 		_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 5000, Category: "еда", Date: svcDate})
 		assert.NoError(t, err)
@@ -57,13 +62,13 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("category without budget", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 1e6, Category: "other", Date: svcDate})
 		assert.NoError(t, err)
 	})
 
 	t.Run("invalid transaction not added", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: -1, Category: "еда", Date: svcDate})
 		var ve *ledger.ValidationError
 		assert.True(t, errors.As(err, &ve))
@@ -71,7 +76,7 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("invalid budget not saved", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		err := svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 0})
 		var ve *ledger.ValidationError
 		assert.True(t, errors.As(err, &ve))
@@ -79,7 +84,7 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("raise limit", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 100}))
 		_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 100, Category: "еда", Date: svcDate})
 		require.NoError(t, err)
@@ -92,7 +97,7 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("budgets sorted", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		for _, c := range []string{"яблоки", "авто", "быт"} {
 			require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: c, Limit: 1}))
 		}
@@ -102,7 +107,7 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("sequential ids", func(t *testing.T) {
-		svc := ledger.NewInMemory()
+		svc := ledgertest.NewInMemory()
 		for want := 1; want <= 3; want++ {
 			saved, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 1, Category: "x", Date: svcDate})
 			require.NoError(t, err)
@@ -111,14 +116,14 @@ func TestServiceBudgetFlow(t *testing.T) {
 	})
 
 	t.Run("services are independent", func(t *testing.T) {
-		a, b := ledger.NewInMemory(), ledger.NewInMemory()
+		a, b := ledgertest.NewInMemory(), ledgertest.NewInMemory()
 		require.NoError(t, a.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 10}))
 		assert.Empty(t, svcBudgets(t, b))
 	})
 }
 
 func TestServiceConcurrentAdd(t *testing.T) {
-	svc := ledger.NewInMemory()
+	svc := ledgertest.NewInMemory()
 	ctx := context.Background()
 
 	var wg sync.WaitGroup
@@ -135,7 +140,7 @@ func TestServiceConcurrentAdd(t *testing.T) {
 }
 
 func TestServiceReport(t *testing.T) {
-	svc := ledger.NewInMemory()
+	svc := ledgertest.NewInMemory()
 	ctx := context.Background()
 	_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 10, Category: "food", Date: svcDate})
 	require.NoError(t, err)
@@ -166,7 +171,7 @@ func TestNewWithBadDatabase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	svc, closeFn, err := ledger.New(ctx)
+	svc, closeFn, err := ledgerapp.New(ctx)
 	require.Error(t, err)
 	assert.Nil(t, svc)
 	assert.Nil(t, closeFn)
@@ -180,7 +185,7 @@ func TestPublicCheckValid(t *testing.T) {
 
 func TestServiceImport(t *testing.T) {
 	ctx := context.Background()
-	svc := ledger.NewInMemory()
+	svc := ledgertest.NewInMemory()
 	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 25}))
 
 	txs := make([]ledger.Transaction, 5)
@@ -207,7 +212,7 @@ func TestServiceImport(t *testing.T) {
 
 func TestServiceCSV(t *testing.T) {
 	ctx := context.Background()
-	svc := ledger.NewInMemory()
+	svc := ledgertest.NewInMemory()
 	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 15}))
 
 	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n01.10.2026,такси,1,\n"
@@ -235,7 +240,7 @@ func TestMigrateWithBadDatabase(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:y@127.0.0.1:1/z?sslmode=disable")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	assert.Error(t, ledger.Migrate(ctx))
+	assert.Error(t, ledgerapp.Migrate(ctx))
 }
 
 func TestMigrateIsIdempotent(t *testing.T) {
@@ -244,6 +249,75 @@ func TestMigrateIsIdempotent(t *testing.T) {
 		t.Skip("LEDGER_TEST_DATABASE_URL is not set")
 	}
 	t.Setenv("DATABASE_URL", dsn)
-	require.NoError(t, ledger.Migrate(context.Background()), "база уже мигрирована: повторный Migrate без ошибок")
-	require.NoError(t, ledger.Migrate(context.Background()))
+	require.NoError(t, ledgerapp.Migrate(context.Background()), "база уже мигрирована: повторный Migrate без ошибок")
+	require.NoError(t, ledgerapp.Migrate(context.Background()))
+}
+
+// failingReader отдаёт часть данных и ошибку чтения: так проверяется, что сбой ридера не маскируется под ошибку JSON.
+type failingReader struct{ data string }
+
+var errBoom = errors.New("boom")
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.data == "" {
+		return 0, errBoom
+	}
+	n := copy(p, f.data)
+	f.data = f.data[n:]
+	return n, nil
+}
+
+func TestLoadBudgets(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("valid json from file through bufio", func(t *testing.T) {
+		svc := ledgertest.NewInMemory()
+		f, err := os.Open("budgets.json")
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+
+		require.NoError(t, ledger.LoadBudgets(ctx, svc, bufio.NewReader(f)))
+		assert.Equal(t, []ledger.Budget{{Category: "food", Limit: 5000}, {Category: "transport", Limit: 3000}}, svcBudgets(t, svc))
+	})
+
+	t.Run("upsert existing category", func(t *testing.T) {
+		svc := ledgertest.NewInMemory()
+		require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "food", Limit: 1}))
+		require.NoError(t, ledger.LoadBudgets(ctx, svc, strings.NewReader(`[{"category":"food","limit":10}]`)))
+		assert.Equal(t, []ledger.Budget{{Category: "food", Limit: 10}}, svcBudgets(t, svc))
+	})
+
+	t.Run("empty array is fine", func(t *testing.T) {
+		svc := ledgertest.NewInMemory()
+		require.NoError(t, ledger.LoadBudgets(ctx, svc, strings.NewReader(`[]`)))
+		assert.Empty(t, svcBudgets(t, svc))
+	})
+
+	tests := []struct {
+		name    string
+		r       io.Reader
+		wantMsg string
+	}{
+		{"not json", strings.NewReader(`food: 5`), "load budgets"},
+		{"empty input", strings.NewReader(``), "load budgets"},
+		{"unknown field", strings.NewReader(`[{"category":"food","limit":5,"extra":1}]`), "load budgets"},
+		{"invalid budget", strings.NewReader(`[{"category":"food","limit":0}]`), "budget #0"},
+		{"second budget invalid", strings.NewReader(`[{"category":"food","limit":5},{"category":"","limit":5}]`), "budget #1"},
+		{"read error", &failingReader{data: `[{"category":"fo`}, "boom"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := ledgertest.NewInMemory()
+			err := ledger.LoadBudgets(ctx, svc, tt.r)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantMsg)
+			assert.Empty(t, svcBudgets(t, svc), "при ошибке разбора ничего не сохраняется")
+		})
+	}
+
+	t.Run("invalid budget keeps validation error", func(t *testing.T) {
+		err := ledger.LoadBudgets(ctx, ledgertest.NewInMemory(), strings.NewReader(`[{"category":"food","limit":-1}]`))
+		var ve *ledger.ValidationError
+		require.True(t, errors.As(err, &ve))
+	})
 }
