@@ -1,3 +1,8 @@
+# Стенд итогового проекта: db (PostgreSQL 17), redis (Redis 7), ledger (gRPC :50051), auth (gRPC :50052), gateway (HTTP :8080).
+# Запуск из корня репозитория: cp .env.example .env && docker compose up -d --build
+# Секреты и порты - в .env (см. .env.example). Миграции применяют сами сервисы флагом -migrate при старте:
+# ledger - таблица версий goose_db_version, auth - auth_goose_db_version, обе в базе cashapp.
+
 services:
   db:
     image: postgres:17-alpine
@@ -26,6 +31,53 @@ services:
       timeout: 3s
       retries: 10
 
+  ledger:
+    build:
+      context: .
+      dockerfile: ledger/Dockerfile
+    command: ["-migrate"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
+      REDIS_ADDR: redis:6379
+      LEDGER_GRPC_ADDR: ":50051"
+    ports:
+      - "${LEDGER_PORT:-50051}:50051"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "-addr", "localhost:50051"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  auth:
+    build:
+      context: .
+      dockerfile: auth/Dockerfile
+    command: ["-migrate"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
+      AUTH_GRPC_ADDR: ":50052"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required - copy .env.example to .env and set a random string of 32+ bytes (openssl rand -hex 32)}
+      JWT_TTL: ${JWT_TTL:-24h}
+    ports:
+      - "${AUTH_PORT:-50052}:50052"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "-addr", "localhost:50052"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
   gateway:
     build:
       context: .
@@ -33,13 +85,14 @@ services:
     ports:
       - "${GATEWAY_PORT:-8080}:8080"
     environment:
-      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
-      REDIS_ADDR: redis:6379
+      LEDGER_ADDR: ledger:50051
+      AUTH_ADDR: auth:50052
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required - copy .env.example to .env and set a random string of 32+ bytes (openssl rand -hex 32)}
       REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
     depends_on:
-      db:
+      ledger:
         condition: service_healthy
-      redis:
+      auth:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
