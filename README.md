@@ -1,480 +1,404 @@
 # golang-study
 
-Учебный проект: набор Go-сервисов для учёта личных финансов.
+Итоговый проект курса «Язык Go»: сервис учёта личных финансов из трёх Go-сервисов. Траты и бюджеты по категориям, отчёт за период
+с процентом использования бюджета, пакетный импорт, импорт и экспорт CSV, регистрация и вход по JWT, Google-таблица как клиент API.
 
-| Сервис    | Описание |
-|-----------|----------|
-| `gateway` | HTTP-шлюз на chi: REST API для транзакций, бюджетов и отчётов. Работает с интерфейсом `ledger.Service` и ничего не знает про PostgreSQL и Redis. |
-| `ledger`  | Учёт транзакций и бюджетов по категориям с проверкой лимитов. Слои domain, repository, service и app; данные хранятся в PostgreSQL, отчёты и список бюджетов кешируются в Redis. |
+| Сервис    | Что делает |
+|-----------|------------|
+| `gateway` | HTTP API на chi (`:8080`): REST-эндпоинты, проверка JWT, Swagger UI. С PostgreSQL и Redis сам не работает: данные идут в ledger, регистрация и вход - в auth, оба по gRPC. |
+| `ledger`  | gRPC-сервис `ledger.v1.LedgerService` (`:50051`): транзакции и бюджеты с проверкой лимита, конкурентный отчёт, импорт пулом воркеров, CSV. PostgreSQL и кеш отчётов и бюджетов в Redis. |
+| `auth`    | gRPC-сервис `auth.v1.AuthService` (`:50052`): регистрация, вход, выдача и проверка JWT (HS256). Пользователи в PostgreSQL, пароли - bcrypt. |
 
-Каждый сервис — отдельный Go-модуль. `gateway` подключает `ledger` через `replace => ../ledger` в `gateway/go.mod`, `go.work` не нужен.
-Подробности по сервисам: [ledger/README.md](ledger/README.md), [gateway/README.md](gateway/README.md).
+Каждый сервис - отдельный Go-модуль. `gateway` подключает `ledger` и `auth` через `replace => ../ledger` и `replace => ../auth` в `gateway/go.mod`,
+`go.work` не нужен. Подробности: [ledger/README.md](ledger/README.md), [gateway/README.md](gateway/README.md), [auth/README.md](auth/README.md).
+
+## Архитектура
+
+```
+  Google Sheets (Apps Script)      curl / Swagger UI / браузер
+              │ HTTPS (туннель)             │ HTTP
+              └──────────────┬──────────────┘
+                             ▼
+                ┌──────────────────────────┐   JWT проверяется на месте (auth/token, общий JWT_SECRET)
+                │ gateway  :8080 (HTTP)    │   /ping, /swagger/, /api/auth/*, /api/* (Bearer)
+                └──────┬────────────┬──────┘
+               gRPC    │            │    gRPC
+   ledger.v1.LedgerService          auth.v1.AuthService
+                       ▼            ▼
+        ┌──────────────────┐   ┌──────────────────┐
+        │ ledger  :50051   │   │ auth  :50052     │
+        └───┬──────────┬───┘   └────────┬─────────┘
+            │          │                │
+            ▼          ▼                ▼
+        ┌───────┐  ┌──────────────────────────────┐
+        │ Redis │  │ PostgreSQL, база cashapp     │
+        │ кеш   │  │ budgets, expenses (ledger)   │
+        └───────┘  │ users (auth)                 │
+                   └──────────────────────────────┘
+```
+
+- HTTP-слой gateway работает с интерфейсом `ledger.Service`. В стенде его реализует gRPC-клиент `ledgerclient.New(conn)`, в тестах - сервис в памяти
+  `ledger.NewInMemory()`. Клиент возвращает те же доменные ошибки (`ledger.ErrBudgetExceeded`, `*ledger.ValidationError`, `context.DeadlineExceeded`),
+  поэтому все HTTP-эндпоинты проксируются в ledger без изменений в handlers, а ошибки gRPC переводятся в HTTP-коды:
+  `INVALID_ARGUMENT` - 400, `FAILED_PRECONDITION` - 409, `DEADLINE_EXCEEDED`/`CANCELED` - 504, `UNAVAILABLE` - 503, остальное - 500.
+- Регистрация и вход - вызовы `auth.v1.AuthService`. Выданный JWT gateway проверяет сам пакетом `auth/token` тем же `JWT_SECRET`, без похода в auth на каждый запрос.
+- Ledger и auth работают с одной базой `cashapp` и применяют свои миграции при старте (`-migrate`): у ledger таблица версий goose `goose_db_version`,
+  у auth - `auth_goose_db_version`.
+- Внутри ledger и auth - слои domain, repository, service, app и транспорт grpcserver; направление зависимостей проверяют arch-тесты (`*/arch_test.go`).
 
 ## Структура
 
 ```
-docker-compose.yml           стенд: db (PostgreSQL 17), redis (Redis 7) и gateway
-.dockerignore                что не попадает в контекст сборки образов
-scripts/compose-smoke.sh     проверка стенда compose: образы, healthcheck, эндпоинты, graceful shutdown
+docker-compose.yml             стенд: db, redis, ledger, auth, gateway
+.env.example                   секрет JWT, TTL токена, таймаут, порты; скопировать в .env
+.dockerignore                  что не попадает в контекст сборки (в том числе .env)
+scripts/compose-smoke.sh       проверка стенда compose от сборки до graceful shutdown
+docs/demo.md                   демо-сценарий: таблица -> API -> отчёт с анализом трат
+sheets/                        Google Sheets: Apps Script (Code.gs), манифест, примеры CSV (examples/)
 ledger/
-  ledger.go                  публичная точка входа: алиасы типов, Service, New, NewInMemory, CheckValid, ErrBudgetExceeded
-  internal/domain/           сущности и валидация, Money, ошибки, интерфейсы репозиториев и TxManager, ParseBudgets, ImportSummary и лимиты импорта (import.go),
-                             формат и разбор CSV (csv.go)
-  internal/repository/memory/  репозитории в памяти (юнит-тесты, режим без БД)
-  internal/repository/pg/    репозитории PostgreSQL: только SQL, транзакция и FOR UPDATE
-  internal/repository/repotest/  общий контракт-тест репозиториев для memory и pg
-  internal/service/          интерфейс Service, бизнес-логика (правило бюджета, конкурентный отчёт с heartbeat и процентом от бюджета), кеш-декоратор
-                             со сбросом отчётов после записей, пакетный импорт пулом воркеров (import.go), экспорт и импорт CSV (csv.go)
-  internal/app/              фабрика New(ctx) и NewInMemory(): окружение, подключение, сборка; Migrate - встроенные миграции goose
-  internal/db/               подключение к PostgreSQL (pgx), DSN из окружения, пул соединений
-  internal/cache/            Redis-клиент (go-redis v9), JSON с TTL, DeleteByPrefix (SCAN + DEL)
-  internal/testdb/           хелперы интеграционных тестов (используются только из _test.go)
-  migrations/                миграции goose (*.sql) и embed.go: они же встроены в бинарь (migrations.FS) для ledger.Migrate
-  cmd/ledger/                демо-программа
-  Dockerfile                 multi-stage сборка образа демо-программы (контекст сборки - корень репозитория)
+  ledger.go                    публичный пакет: алиасы типов, Service, New, NewInMemory, Migrate, ErrBudgetExceeded
+  api/ledgerv1/                gRPC-контракт ledger.proto и сгенерированный код (go generate ./api/ledgerv1)
+  ledgerclient/                публичный gRPC-клиент: ledger.Service поверх ledger.v1 (им пользуется gateway)
+  internal/domain/             сущности, валидация, Money, ошибки, интерфейсы репозиториев, импорт и формат CSV
+  internal/service/            бизнес-логика: правило бюджета, конкурентный отчёт, пул импорта, CSV, кеш-декоратор
+  internal/repository/         pg (PostgreSQL), memory (в памяти), repotest (общий контракт-тест)
+  internal/grpcserver/         LedgerService: перевод ошибок в коды gRPC, частичная сводка импорта, health, reflection
+  internal/grpcconv/           доменные типы <-> сообщения ledger.v1 (общий для сервера и клиента)
+  internal/app/                фабрики New (PostgreSQL + Redis), NewInMemory, Migrate
+  internal/{db,cache,testdb}/  pgx, go-redis, хелперы интеграционных тестов
+  migrations/                  SQL-миграции goose, встроены в бинарь (embed)
+  cmd/ledger/                  gRPC-сервер ledger (-migrate)
+  cmd/healthcheck/             проверка grpc.health.v1 для healthcheck контейнеров ledger и auth
+  cmd/demo/                    демо-программа ранних ДЗ (работает с базой напрямую, без gRPC)
+  Dockerfile
+auth/
+  api/authv1/                  gRPC-контракт auth.proto и сгенерированный код
+  token/                       публичный пакет: выпуск и проверка JWT (им проверяет токены gateway)
+  internal/                    domain, service, repository, grpcserver, app, db, testdb
+  migrations/                  миграция таблицы users (таблица версий auth_goose_db_version)
+  cmd/auth/                    gRPC-сервер auth (-migrate)
+  Dockerfile
 gateway/
-  main.go                    HTTP-сервер на :8080, graceful shutdown; сервис берёт из ledger.New
-  internal/api/              роутер, Handler поверх ledger.Service, DTO, middleware (логирование, Content-Type, таймаут запроса),
-                             пакетный импорт POST /api/transactions/bulk (bulk.go)
-  Dockerfile                 multi-stage сборка образа gateway (контекст сборки - корень репозитория)
+  main.go                      конфигурация из env, gRPC-клиенты ledger и auth, HTTP-сервер, graceful shutdown
+  api/                         openapi.yaml (встроена в бинарь) для Swagger UI
+  internal/api/                роутер, handlers, DTO, middleware (логирование, Content-Type, таймаут, JWT), auth, bulk, CSV, Swagger
+  Dockerfile
 ```
 
-Зависимости направлены внутрь: `gateway` -> `ledger` (публичный пакет) -> `app` -> `service` -> `domain` <- `repository/*`.
-`domain` и `service` не знают про базы данных, `repository/*` не знают про сервис, а про подключение к PostgreSQL и Redis знает только `app`.
-Это проверяют arch-тесты (`ledger/arch_test.go`, `gateway/arch_test.go`).
+## Быстрый старт (Docker Compose)
 
-Gateway - отдельный модуль и не может импортировать `ledger/internal/...` (правило Go для каталогов `internal`). Поэтому корневой пакет
-`ledger` - тонкая публичная обёртка: он выводит наружу нужные типы алиасами (`ledger.Service = service.Service`,
-`ledger.Transaction = domain.Transaction`, ...) и фабрику `ledger.New`. Алиасы дают те же типы, поэтому `errors.Is(err, ledger.ErrBudgetExceeded)`
-и `errors.As` работают в gateway как раньше.
-
-## Требования
-
-- Go 1.26+
-- Docker и Docker Compose (PostgreSQL, Redis и образы сервисов)
-- goose: `go install github.com/pressly/goose/v3/cmd/goose@latest`
-
-## Быстрый старт
-
-Команды выполняются из корня репозитория.
-
-1. Поднять PostgreSQL и Redis:
-
-   ```sh
-   docker compose up -d db redis
-   ```
-
-   Сервис называется `db`. Если раньше стенд поднимался со старым сервисом `postgres`, добавьте `--remove-orphans`:
-   `docker compose up -d --remove-orphans db redis` (том `pgdata` с данными сохраняется). Без списка сервисов `docker compose up -d` поднимет ещё и gateway.
-
-   Вместо compose можно запустить контейнеры вручную:
-
-   ```sh
-   docker run -d --name cashapp-postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cashapp -p 5432:5432 postgres:17-alpine
-   docker run -d --name cashapp-redis -p 6379:6379 redis:7-alpine
-   ```
-
-2. Применить миграции (откат — та же команда с `down`):
-
-   ```sh
-   export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
-   goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
-   ```
-
-3. Запустить ledger: он покажет демонстрацию `CheckValid`, подключится к базам, загрузит бюджеты из `budgets.json` и напечатает данные.
-
-   ```sh
-   cd ledger && go run ./cmd/ledger -seed budgets.json && cd ..
-   ```
-
-4. Запустить gateway:
-
-   ```sh
-   cd gateway && go run .
-   ```
-
-Если порт 5432 уже занят, поменяйте проброс порта в `docker-compose.yml` и порт в `DATABASE_URL`.
-
-### Переменные окружения
-
-| Переменная       | По умолчанию     | Описание |
-|------------------|------------------|----------|
-| `DATABASE_URL`   | —                | полный DSN PostgreSQL, приоритетнее `DB_*` |
-| `DB_HOST`, `DB_PORT` | `localhost`, `5432` | адрес PostgreSQL |
-| `DB_USER`, `DB_PASS` | `postgres`, `postgres` | учётные данные |
-| `DB_NAME`        | `cashapp`        | база данных, `sslmode=disable` |
-| `REDIS_ADDR`     | `localhost:6379` | адрес Redis |
-| `REDIS_DB`       | `0`              | номер базы Redis |
-| `REDIS_PASSWORD` | пусто            | пароль Redis |
-| `REQUEST_TIMEOUT` | `2s`            | только gateway: таймаут запроса, длительность Go (`50ms`, `2s`, `1m`) |
-
-Ledger и gateway при старте вызывают фабрику `ledger.New(ctx)`: она подключается к PostgreSQL и Redis, пишет в лог `connected to PostgreSQL (...)` и
-`connected to Redis (...)` и возвращает сервис и `closeFn` для закрытия соединений. Если подключиться не удалось, процесс завершается с понятной ошибкой.
-Миграции фабрика не запускает: схему применяют отдельно через `goose up` или вызовом `ledger.Migrate(ctx)` (см. ниже).
-
-### Встроенные миграции
-
-Файлы `ledger/migrations/*.sql` встроены в бинарь через `embed` (`ledger/migrations/embed.go`, `migrations.FS`). `ledger.Migrate(ctx)` применяет их
-библиотекой goose (Provider API, диалект postgres, стандартная таблица версий `goose_db_version`) к базе из того же окружения, что и `ledger.New`
-(`DATABASE_URL` или `DB_*`). Таблица та же, что у goose CLI, поэтому вызов идемпотентен: на уже мигрированной базе он ничего не меняет и пишет в лог
-`migrations: database is up to date (version 2)`, на пустой - применяет всё (`migrations: applied 2, version 2`). Параллельные запуски сериализуются
-advisory-блокировкой PostgreSQL. `ledger.New` миграции по-прежнему не запускает; флага в демо-программе пока нет, вызов делает сам потребитель библиотеки.
-
-## Docker
-
-Стенд из HW11 - три сервиса в `docker-compose.yml`: `db` (PostgreSQL 17), `redis` (Redis 7) и `gateway` (собирается из `gateway/Dockerfile`).
-Все команды выполняются из корня репозитория.
-
-1. Поднять базу и Redis и дождаться статуса `healthy` (healthcheck базы - `pg_isready -U postgres -d cashapp`, Redis - `redis-cli ping`):
-
-   ```sh
-   docker compose up -d db redis
-   docker compose ps
-   ```
-
-2. Применить миграции с хоста через проброшенный порт 5432. Имя базы в этом проекте `cashapp`; `cashcraft` из задания - та же база, только под другим именем.
-
-   ```sh
-   export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
-   goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
-   ```
-
-   Миграции автоматически не применяются (отдельного сервиса миграций нет). Без них gateway стартует, но запросы к данным вернут 500.
-
-3. Собрать и запустить gateway, проверить статус и логи:
-
-   ```sh
-   docker compose up -d --build gateway
-   docker compose ps          # gateway: healthy
-   docker compose logs gateway
-   ```
-
-   Внутри сети compose gateway ходит в базу и Redis по именам сервисов: `DATABASE_URL=postgres://postgres:postgres@db:5432/cashapp?sslmode=disable`,
-   `REDIS_ADDR=redis:6379`. Gateway ждёт, пока у `db` и `redis` появится `healthy` (`depends_on` с `condition: service_healthy`), потому что без них он не стартует.
-
-4. Проверить снаружи, с хоста (остальные эндпоинты - в примерах cURL ниже):
-
-   ```sh
-   curl http://localhost:8080/ping
-   curl -X POST http://localhost:8080/api/budgets -H "Content-Type: application/json" -d '{"category":"food","limit":500}'
-   curl -X POST http://localhost:8080/api/transactions -H "Content-Type: application/json" -d '{"amount":450,"category":"food","description":"lunch","date":"2025-09-10"}'
-   curl http://localhost:8080/api/transactions
-   curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
-   curl -X POST http://localhost:8080/api/transactions/bulk -H "Content-Type: application/json" \
-     -d '[{"amount":5,"category":"taxi","date":"2025-09-12"},{"amount":5,"category":"taxi","date":"12.09.2025"}]'
-   ```
-
-   и изнутри контейнера (в образе есть `wget` из busybox, им же работает healthcheck):
-
-   ```sh
-   docker compose exec gateway wget -qO- http://localhost:8080/ping
-   ```
-
-5. Остановить: `docker compose down` оставляет данные (том `pgdata`), `docker compose down -v` удаляет и том, то есть всю базу.
-
-Переменные compose, все необязательные: `DB_PORT`, `REDIS_PORT`, `GATEWAY_PORT` (хост-порты, по умолчанию 5432, 6379, 8080) и `REQUEST_TIMEOUT` (по умолчанию `2s`).
-Для локальной разработки по-прежнему хватает `docker compose up -d db redis` и запуска `go run .` на хосте.
-
-### Образы
+Нужны Docker и Docker Compose. Команды выполняются из корня репозитория.
 
 ```sh
+cp .env.example .env
+# в .env замените JWT_SECRET на случайную строку: openssl rand -hex 32
+docker compose up -d --build
+docker compose ps            # db, redis, ledger, auth, gateway - healthy
+curl http://localhost:8080/ping
+# {"message":"pong"}
+```
+
+Compose поднимает пять сервисов: `db` (PostgreSQL 17), `redis` (Redis 7), `ledger` и `auth` (собираются из своих Dockerfile, стартуют с `-migrate`
+и ждут `healthy` у db и redis) и `gateway` (ждёт `healthy` у ledger и auth). Миграции применяются автоматически, отдельный шаг с goose не нужен.
+Без `JWT_SECRET` в `.env` или окружении `docker compose` откажется запускаться с подсказкой.
+
+Регистрация, вход и защищённый вызов:
+
+```sh
+curl -X POST http://localhost:8080/api/auth/register \
+  -H "Content-Type: application/json" -d '{"email":"demo@example.com","password":"secret123"}'
+# 201 {"id":1,"email":"demo@example.com"}
+
+TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login \
+  -H "Content-Type: application/json" -d '{"email":"demo@example.com","password":"secret123"}' \
+  | sed -E 's/.*"access_token":"([^"]+)".*/\1/')     # или: | jq -r .access_token
+
+curl -X POST http://localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"category":"еда","limit":500}'
+# 201 {"category":"еда","limit":500}
+
+curl -X POST http://localhost:8080/api/transactions -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}'
+# 201 {"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}
+
+curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN"
+# 200 {"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[{"category":"еда","total":450,"budget":500,"percent_of_budget":90}]}
+
+curl -i http://localhost:8080/api/transactions          # без токена
+# HTTP/1.1 401 Unauthorized
+# {"error":"missing or invalid token"}
+```
+
+Логи и остановка:
+
+```sh
+docker compose logs ledger | grep cache     # cache miss / cache hit отчёта
+docker compose down                         # данные остаются в томе
+docker compose down -v                      # удалить и данные
+```
+
+Порты на хосте задаются в `.env`: `GATEWAY_PORT` (8080), `LEDGER_PORT` (50051), `AUTH_PORT` (50052), `DB_PORT` (5432), `REDIS_PORT` (6379).
+Ledger и auth проброшены наружу, чтобы к ним можно было обратиться через grpcurl (см. [gRPC](#grpc)).
+
+Полный сценарий с данными из Google-таблицы, отчётом и анализом трат - [docs/demo.md](docs/demo.md).
+
+### Образы и проверка стенда
+
+Все образы собираются из корня репозитория (контекст сборки - корень, Dockerfile выбирается ключом `-f`): gateway зависит от соседних модулей `ledger`
+и `auth` через `replace`, а образ auth берёт из модуля ledger бинарь `healthcheck`.
+
+```sh
+docker build -f ledger/Dockerfile  -t cashapp-ledger .
+docker build -f auth/Dockerfile    -t cashapp-auth .
 docker build -f gateway/Dockerfile -t cashapp-gateway .
-docker build -f ledger/Dockerfile -t cashapp-ledger .
 ```
 
-Gateway без базы и Redis не стартует, поэтому одиночный `docker run` работает только рядом с ними. Пример при базе и Redis на хосте (из контейнера хост виден как `host.docker.internal`):
+- Builder - `golang:1.26-alpine`: сначала копируются только `go.mod`/`go.sum` и выполняется `go mod download` (слой кешируется), потом исходники.
+  Бинари собираются с `CGO_ENABLED=0 -trimpath -ldflags "-s -w"` и запускаются в `alpine` от непривилегированного пользователя `app`.
+- Healthcheck: у ledger и auth - `/app/healthcheck -addr localhost:<порт>` (маленький Go-бинарь `ledger/cmd/healthcheck`, протокол `grpc.health.v1`,
+  внешний `grpc_health_probe` не нужен), у gateway - `wget -qO- http://localhost:8080/ping`.
+- `ENTRYPOINT` в exec-форме: процесс получает SIGTERM от `docker stop` и завершается штатно (`ledger stopped`, `auth stopped`, `gateway stopped`).
+
+`bash scripts/compose-smoke.sh` собирает образы, поднимает стенд отдельным проектом compose `finalsmoke` на портах 15432, 16379, 18080, 15051 и 15052
+(со своим случайным `JWT_SECRET`) и проверяет: healthy всех сервисов, миграции обоих сервисов, `/ping`, Swagger, grpc health, 401 без токена,
+регистрацию и вход, все эндпоинты с токеном (в том числе 409, 400, bulk, импорт и экспорт CSV), отчёт с `percent_of_budget`, `cache miss` и `cache hit`
+в логах ledger, 503 при остановленном ledger и восстановление после перезапуска, graceful shutdown gateway, ledger и auth. В конце удаляет только свой проект;
+`KEEP=1` оставляет стенд.
+
+## Локальный запуск без Docker
+
+Нужны Go 1.26+, PostgreSQL (база `cashapp`, пользователь `postgres`/`postgres`) и Redis на стандартных портах. Каждый сервис - в своём терминале,
+пути от корня репозитория:
 
 ```sh
-docker run --rm -p 8080:8080 \
-  -e DATABASE_URL="postgres://postgres:postgres@host.docker.internal:5432/cashapp?sslmode=disable" \
-  -e REDIS_ADDR=host.docker.internal:6379 cashapp-gateway
+export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
+export JWT_SECRET="..."                           # одна и та же строка от 32 байт у auth и gateway (openssl rand -hex 32)
+
+cd ledger && go run ./cmd/ledger -migrate         # ledger gRPC listening on [::]:50051
+cd auth && go run ./cmd/auth -migrate             # auth gRPC listening on [::]:50052
+cd gateway && go run .                            # gateway listening on :8080
 ```
 
-Образ ledger собирается, но в compose не входит: он запускает демо-программу (`-seed budgets.json`), и сервисом он станет позже. Gateway использует ledger как библиотеку.
+Gateway стартует и без ledger и auth (gRPC-соединения ленивые) и пишет их адреса в лог; пока сервис не запущен, запросы к нему получают
+503 `{"error":"ledger service unavailable"}` или `{"error":"auth service unavailable"}`. Ctrl+C (SIGINT) или SIGTERM останавливают каждый сервис штатно.
 
-**Почему контекст сборки - корень репозитория, а не `./gateway`.** Gateway подключает ledger через `replace => ../ledger` в `gateway/go.mod`. Docker видит только файлы
-внутри контекста, поэтому при сборке из `./gateway` каталога `ledger` в образе не окажется и `go build` не найдёт модуль. Контекст - корень, а нужный Dockerfile выбирается ключом `-f`
-(в compose - `build: { context: ., dockerfile: gateway/Dockerfile }`). Для единообразия так же собирается и `ledger/Dockerfile`. Корневой `.dockerignore` отсекает `.git`, файлы покрытия, бинарники, README и скрипты.
+Схему можно применить и goose CLI (`go install github.com/pressly/goose/v3/cmd/goose@latest`):
+`goose -dir ./ledger/migrations postgres "$DATABASE_URL" up` и `goose -table auth_goose_db_version -dir ./auth/migrations postgres "$DATABASE_URL" up`.
 
-Как устроена сборка:
+## Переменные окружения
 
-- Builder - `golang:1.26-alpine` (в `go.mod` указан `go 1.26.0`, образ `golang:1.24-alpine` из примера задания не подошёл бы).
-- Сначала копируются только `go.mod` и `go.sum` обоих модулей и выполняется `go mod download`, потом исходники: пока зависимости не менялись, слой с ними берётся из кеша, и правка кода пересобирает только последние слои.
-- Бинарь собирается с `CGO_ENABLED=0 -trimpath -ldflags "-s -w"`, поэтому запускается в минимальном `alpine` без Go. Процесс работает от непривилегированного пользователя `app`.
-- `ENTRYPOINT` записан в exec-форме: процесс получает SIGTERM от `docker stop` и завершается через graceful shutdown (в логе `gateway stopped`).
+Секрет (`JWT_SECRET`) и настройки берутся только из окружения; в compose - из `.env` (образец - [.env.example](.env.example)). `.env` в git не попадает.
 
-### Проверка стенда
+**gateway**
 
-`bash scripts/compose-smoke.sh` собирает образы, поднимает стенд в отдельном проекте compose `hw11smoke` на портах 15432, 16379 и 18080, применяет миграции, проверяет все эндпоинты
-(включая summary и bulk), `wget` внутри контейнера, данные в базе, перезапуск и остановку gateway, затем сносит только свой проект. Рабочий стенд и его данные скрипт не трогает. `KEEP=1` оставляет стенд после проверки.
+| Переменная        | По умолчанию      | Описание |
+|-------------------|-------------------|----------|
+| `JWT_SECRET`      | —                 | **обязателен**, не короче 32 байт, тот же, что у auth; иначе gateway не стартует и пишет причину |
+| `LEDGER_ADDR`     | `localhost:50051` | адрес gRPC ledger |
+| `AUTH_ADDR`       | `localhost:50052` | адрес gRPC auth |
+| `HTTP_ADDR`       | `:8080`           | адрес HTTP-сервера |
+| `REQUEST_TIMEOUT` | `2s`              | таймаут запроса, длительность Go (`500ms`, `2s`); неверное значение - gateway не стартует |
+
+**ledger**
+
+| Переменная         | По умолчанию     | Описание |
+|--------------------|------------------|----------|
+| `LEDGER_GRPC_ADDR` | `:50051`         | адрес gRPC-сервера |
+| `DATABASE_URL`     | —                | полный DSN PostgreSQL, приоритетнее `DB_*` |
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME` | `localhost`, `5432`, `postgres`, `postgres`, `cashapp` | части DSN, `sslmode=disable` |
+| `REDIS_ADDR`       | `localhost:6379` | адрес Redis |
+| `REDIS_DB`, `REDIS_PASSWORD` | `0`, пусто | номер базы и пароль Redis |
+
+**auth**
+
+| Переменная       | По умолчанию | Описание |
+|------------------|--------------|----------|
+| `AUTH_GRPC_ADDR` | `:50052`     | адрес gRPC-сервера |
+| `DATABASE_URL` / `DB_*` | как у ledger | PostgreSQL |
+| `JWT_SECRET`     | —            | **обязателен**, не короче 32 байт |
+| `JWT_TTL`        | `24h`        | время жизни токена |
+
+**compose** (`.env`): `JWT_SECRET` (обязателен), `JWT_TTL`, `REQUEST_TIMEOUT` и порты на хосте `DB_PORT`, `REDIS_PORT`, `GATEWAY_PORT`, `LEDGER_PORT`, `AUTH_PORT`.
+Внутри сети compose сервисы обращаются друг к другу по именам: `db:5432`, `redis:6379`, `ledger:50051`, `auth:50052`.
 
 ## API
 
-Все ответы — JSON с `Content-Type: application/json; charset=utf-8`. Каждый запрос логируется: метод, путь, статус, длительность.
+Документация - Swagger UI: http://localhost:8080/swagger/ (спецификация - `GET /swagger/openapi.yaml`, файл [gateway/api/openapi.yaml](gateway/api/openapi.yaml)).
+Подробное описание и примеры - [gateway/README.md](gateway/README.md).
 
-| Метод  | Путь                   | Описание | Успех |
-|--------|------------------------|----------|-------|
-| `GET`  | `/ping`                | `{"message":"pong"}` | 200 |
-| `POST` | `/api/transactions`    | добавить транзакцию | 201 |
-| `POST` | `/api/transactions/bulk` | пакетный импорт массива транзакций пулом воркеров, `?workers=` | 200 |
-| `GET`  | `/api/transactions`    | список транзакций, новые сверху; пустой список — `[]` | 200 |
-| `POST` | `/api/budgets`         | создать или обновить бюджет категории | 201 |
-| `GET`  | `/api/budgets`         | список бюджетов по категориям; пустой список — `[]` | 200 |
-| `GET`  | `/api/reports/summary` | суммы по категориям за интервал `?from=YYYY-MM-DD&to=YYYY-MM-DD` | 200 |
+| Метод  | Путь | Доступ | Описание |
+|--------|------|--------|----------|
+| `GET`  | `/ping` | публичный | `{"message":"pong"}` |
+| `GET`  | `/swagger/`, `/swagger/openapi.yaml` | публичный | Swagger UI и спецификация |
+| `POST` | `/api/auth/register` | публичный | регистрация `{"email","password"}`, 201 |
+| `POST` | `/api/auth/login` | публичный | вход, ответ `{"access_token","token_type":"Bearer","expires_in"}` |
+| `POST`, `GET` | `/api/transactions` | Bearer | добавить транзакцию (201, 409 при превышении бюджета) / список, новые сверху |
+| `POST` | `/api/transactions/bulk?workers=N` | Bearer | пакетный импорт JSON-массива пулом воркеров, сводка с `index` |
+| `POST` | `/api/transactions/import?workers=N` | Bearer | импорт CSV-файла, сводка с номерами строк `line` |
+| `GET`  | `/api/transactions/export.csv` | Bearer | экспорт всех транзакций в CSV |
+| `POST`, `GET` | `/api/budgets` | Bearer | создать или обновить бюджет категории / список |
+| `GET`  | `/api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` | Bearer | суммы по категориям, `budget` и `percent_of_budget` у категорий с бюджетом |
 
-Тело транзакции: `{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}`. Тело бюджета: `{"category":"еда","limit":5000}`.
-Неизвестные поля, пустое тело, лишние данные после объекта и тело больше 1 MiB отклоняются с кодом 400.
+Ошибки - `{"error":"текст"}`: 400 (валидация, неверный JSON или CSV), 401 (нет токена или он неверный; при входе - неверные email или пароль), 404, 405,
+409 (`budget exceeded`, `user already exists`), 500, 503 (ledger или auth недоступен), 504 (`request timeout`; у bulk и импорта CSV - с частичной сводкой).
 
-Ошибки имеют вид `{"error":"текст"}`:
+## gRPC
 
-| Код | Когда |
-|-----|-------|
-| 400 | некорректный JSON, неверный формат даты, ошибка валидации (`amount must be positive`, `category must not be empty`, ...), отчёт без `from`/`to` или с `from` позже `to`, для `bulk` - не массив, больше 1000 элементов, неверный `workers` |
-| 404 | неизвестный путь |
-| 405 | метод не поддерживается для пути |
-| 409 | транзакция превышает бюджет категории: `{"error":"budget exceeded"}` |
-| 500 | внутренняя ошибка: `{"error":"internal server error"}` |
-| 504 | время обработки вышло или запрос отменён: `{"error":"request timeout"}`; у `bulk` в тело добавлена частичная сводка |
-
-Транзакция в категории без бюджета добавляется без ограничений.
-
-Контекст запроса `r.Context()` с дедлайном от middleware `Timeout` (по умолчанию 2 секунды, см. [Таймауты запросов](#таймауты-запросов)) передаётся
-во все методы сервиса: если клиент отключился или время вышло, работа с БД отменяется и запрос завершается ответом 504. В HW7 записи и списки шли
-с `context.Background()` и таймаутом 5 секунд, а отчёт - с контекстом запроса без таймаута; в HW8 таймаут 5 секунд стоял в каждом handler.
-Теперь единственный источник дедлайна - middleware.
-
-### Примеры cURL
+Контракты: [ledger/api/ledgerv1/ledger.proto](ledger/api/ledgerv1/ledger.proto) (`ledger.v1.LedgerService`: `SetBudget`, `ListBudgets`, `AddTransaction`,
+`ListTransactions`, `GetReportSummary`, `ImportTransactions`, `ExportTransactionsCSV`, `ImportTransactionsCSV`) и
+[auth/api/authv1/auth.proto](auth/api/authv1/auth.proto) (`auth.v1.AuthService`: `Register`, `Login`, `ValidateToken`). Деньги - `double`, даты - строки `YYYY-MM-DD`.
+Оба сервера отдают `grpc.health.v1.Health` и reflection, поэтому grpcurl работает без proto-файлов
+(`go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest`):
 
 ```sh
-curl -X POST http://localhost:8080/api/budgets -H "Content-Type: application/json" -d '{"category":"еда","limit":500}'
-# 201 {"category":"еда","limit":500}
+grpcurl -plaintext localhost:50051 list
+grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
+# {"status": "SERVING"}
+grpcurl -plaintext -d '{"budget":{"category":"еда","limit":500}}' localhost:50051 ledger.v1.LedgerService/SetBudget
+grpcurl -plaintext -d '{"transaction":{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}}' \
+  localhost:50051 ledger.v1.LedgerService/AddTransaction
+# {"transaction": {"id": "1", "amount": 450, "category": "еда", "description": "ланч", "date": "2025-09-10"}}
+grpcurl -plaintext -d '{"transaction":{"amount":100,"category":"еда","date":"2025-09-11"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
+# ERROR: Code: FailedPrecondition  Message: budget exceeded
+grpcurl -plaintext -d '{"from":"2025-09-01","to":"2025-09-30"}' localhost:50051 ledger.v1.LedgerService/GetReportSummary
+# {"from": "2025-09-01", "to": "2025-09-30", "total": 450, "categories": [{"category": "еда", "total": 450, "budget": 500, "percentOfBudget": 90}]}
 
-curl -X POST http://localhost:8080/api/transactions \
-  -H "Content-Type: application/json" \
-  -d '{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}'
-# 201 {"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}
-
-curl -X POST http://localhost:8080/api/transactions -H "Content-Type: application/json" -d '{"amount":450,"category":"еда","description":"ужин","date":"2025-09-11"}'
-# 409 {"error":"budget exceeded"}
-
-curl -X POST http://localhost:8080/api/transactions -H "Content-Type: application/json" -d '{"amount":-1,"category":"еда","date":"2025-09-10"}'
-# 400 {"error":"amount must be positive"}
-
-curl http://localhost:8080/api/transactions
-curl http://localhost:8080/api/budgets
-
-curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
-curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
-# 200 {"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[{"category":"еда","total":450}]}
+grpcurl -plaintext -d '{"email":"demo@example.com","password":"secret123"}' localhost:50052 auth.v1.AuthService/Login
 ```
 
-Первый запрос отчёта считается в PostgreSQL, в логе gateway появляется `cache miss report:summary:2025-09-01:2025-09-30`. Повторный запрос
-в течение 30 секунд отдаётся из Redis (`cache hit`). Кеш отчёта сбрасывается после записей: после успешного `AddTransaction`, после импорта
-(bulk и CSV), принявшего хотя бы одну транзакцию (в том числе при 504 с частичной сводкой), и после `SetBudget` удаляются все ключи `report:summary:*`
-(обход `SCAN MATCH report:summary:*` и `DEL` пачками, без блокирующего `KEYS`). Следующий запрос отчёта снова даёт `cache miss` и видит новые данные.
-Список бюджетов кешируется под ключом `budgets:all` на 30 секунд и удаляется после каждого `SetBudget`.
-Если Redis недоступен во время работы, ошибка пишется в лог, а запрос выполняется напрямую через PostgreSQL.
+Коды ошибок ledger: `INVALID_ARGUMENT` - ошибка валидации (сообщение - текст ошибки, поле - в деталях `google.rpc.BadRequest`), `FAILED_PRECONDITION` -
+`budget exceeded`, `DEADLINE_EXCEEDED` и `CANCELED`, `INTERNAL` - `internal error` (подробности только в логе ledger). Отказы импорта по элементам приходят
+в сводке с видом ошибки (`VALIDATION`, `BUDGET_EXCEEDED`, `OTHER`), и клиент восстанавливает по нему `ledger.ErrBudgetExceeded` и `*ledger.ValidationError`.
 
-Данные хранятся в PostgreSQL и переживают перезапуск ledger и gateway.
+**Частичная сводка импорта через gRPC.** Ответ, отправленный после дедлайна вызова, до клиента уже не дойдёт. Поэтому `ledgerclient` передаёт в запросе
+импорта мягкий дедлайн `soft_timeout_ms` - 90% оставшегося времени (не меньше 20 мс). Ledger прерывает импорт по нему и возвращает обычный ответ
+со сводкой обработанного и `interrupted = true`; клиент отдаёт эту сводку вместе с `context.DeadlineExceeded`, а gateway отвечает 504 с частичной сводкой.
+Принятые элементы остаются в базе.
 
-### Пакетный импорт
+Пересборка кода из proto: `cd ledger && go generate ./api/ledgerv1`, `cd auth && go generate ./api/authv1` (нужны `protoc`, `protoc-gen-go`,
+`protoc-gen-go-grpc` в `PATH`).
 
-`POST /api/transactions/bulk` принимает JSON-массив тех же объектов, что и `POST /api/transactions`, и добавляет их пулом воркеров (HW10).
-Строгий разбор тот же: неизвестные поля, лишние данные после массива, пустое тело и тело больше 1 MiB дают 400. Не массив (объект, `null`)
-и больше 1000 элементов - тоже 400. Пустой массив `[]` допустим и даёт нулевую сводку.
+## Как устроен ledger
 
-Параметр `?workers=N` - число воркеров: по умолчанию 4, допустимо от 1 до 32, иначе 400 `{"error":"workers must be an integer between 1 and 32"}`.
+**Правило бюджета.** Транзакция в категории с бюджетом принимается, только если сумма трат категории вместе с ней не превышает лимит. Проверка и вставка
+идут в одной транзакции БД под `SELECT ... FOR UPDATE` строки бюджета, поэтому параллельные запросы не превышают лимит вместе. Деньги сравниваются
+в целых центах (`domain.Money`). Категория без бюджета не ограничена.
 
-Каждый элемент обрабатывается независимо и проходит тот же путь, что одиночная транзакция: валидация, правило бюджета и вставка в одной транзакции БД
-под блокировкой бюджета. Поэтому сколько бы воркеров ни работало, лимит категории не превышается. Пакет целиком не откатывается: принятые элементы остаются
-в базе, отказ одного элемента не мешает остальным. Порядок вставки при `workers > 1` не определён (при `workers=1` сохраняется исходный).
+**Кеш (Redis).** Отчёт кешируется под ключом `report:summary:<from>:<to>` на 30 секунд, список бюджетов - под `budgets:all`. В логе ledger:
+`cache miss report:summary:2025-09-01:2025-09-30` при первом запросе, `cache hit ...` при повторном. После успешных `AddTransaction`, `SetBudget` и импорта
+(bulk и CSV) с принятыми элементами все ключи `report:summary:*` удаляются обходом `SCAN` + `DEL` (без блокирующего `KEYS`), после `SetBudget` - и `budgets:all`.
+Ошибки Redis только логируются: запрос выполняется напрямую через PostgreSQL.
 
-Ответ 200 приходит и при частичных отказах:
+**Конкурентный отчёт.** Без кеша: список категорий с тратами за период, затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных
+запросов к БД, каждая пишет в свой слот среза), после чего категории объединяются с бюджетами. Отмена `ctx` останавливает воркеров и прерывает запросы
+в PostgreSQL; отменённый отчёт в кеш не пишется. Пока идёт расчёт, фоновая горутина на `time.Ticker` пишет heartbeat в лог. Процент от бюджета =
+потрачено / бюджет * 100, округление до 2 знаков; `budget` и `percent_of_budget` есть только у категорий с бюджетом, бюджет без трат даёт 0.
 
-```json
-{"accepted":10,"rejected":2,"errors":[{"index":3,"error":"date must be in YYYY-MM-DD format"},{"index":11,"error":"budget exceeded"}]}
-```
+**Пакетный импорт.** Пул воркеров: продюсер кладёт элементы в канал jobs, `workers` воркеров (1..32, по умолчанию 4) вызывают `AddTransaction`,
+результаты собирает отдельный коллектор, счётчики - `atomic`. Каждый элемент проходит то же правило бюджета; пакет целиком не откатывается; ошибки в сводке
+отсортированы по индексу. При отмене - частичная сводка и ошибка с причиной из `ctx`. Не больше 1000 элементов.
 
-`index` - позиция элемента в исходном массиве запроса. Тексты ошибок те же, что у одиночного endpoint (`amount must be positive`, `budget exceeded`, ...);
-неожиданные ошибки хранилища наружу не отдаются (`internal error`), подробности пишутся в лог. `errors` всегда массив, при отсутствии отказов - `[]`.
-Элементы с неверной датой отклоняются в gateway и в ledger не отправляются, но индексы в ответе остаются исходными.
+**CSV.** Экспорт - `id,date,category,amount,description`, новые сверху. Импорт: заголовок обязателен, колонки ищутся по имени без учёта регистра
+(обязательны `date`, `category`, `amount`), BOM и пустые строки пропускаются, не больше 1000 строк данных; ошибки файла - 400, ошибки строк - в сводке
+с номером строки файла (`line`, заголовок - строка 1). Подробности - [ledger/README.md](ledger/README.md#csv).
 
-Если время вышло (`REQUEST_TIMEOUT`) или клиент отключился, ответ 504 несёт частичную сводку: `{"error":"request timeout","accepted":N,"rejected":M,"errors":[...]}`.
-Необработанные и прерванные элементы не считаются ни принятыми, ни отклонёнными, а уже принятые остаются в базе. Для больших пакетов стоит поднять `REQUEST_TIMEOUT`
-(по умолчанию 2 секунды). Если принят хотя бы один элемент (даже при 504), кеш отчёта сбрасывается, как и после одиночной транзакции.
+**Таймауты.** Middleware gateway ставит дедлайн `REQUEST_TIMEOUT` на каждый запрос; контекст уходит в gRPC-вызов (дедлайн передаётся ledger и auth)
+и дальше в запросы к PostgreSQL. Истёкший дедлайн или отключение клиента - 504 `{"error":"request timeout"}` на любом эндпоинте:
 
 ```sh
-# бюджет 100 на food, пакет из 20 транзакций по 10 и 8 воркеров
-curl -X POST "http://localhost:8080/api/transactions/bulk?workers=8" -H "Content-Type: application/json" -d @batch.json
-# 200 {"accepted":10,"rejected":10,"errors":[{"index":10,"error":"budget exceeded"}, ...]}
-
-curl -X POST http://localhost:8080/api/transactions/bulk -H "Content-Type: application/json" \
-  -d '[{"amount":5,"category":"taxi","date":"2026-10-01"},{"amount":5,"category":"taxi","date":"01.10.2026"},{"amount":-3,"category":"taxi","date":"2026-10-01"}]'
-# 200 {"accepted":1,"rejected":2,"errors":[{"index":1,"error":"date must be in YYYY-MM-DD format"},{"index":2,"error":"amount must be positive"}]}
-
-curl -X POST "http://localhost:8080/api/transactions/bulk?workers=0" -H "Content-Type: application/json" -d '[]'
-# 400 {"error":"workers must be an integer between 1 and 32"}
-
-curl -X POST http://localhost:8080/api/transactions/bulk -H "Content-Type: application/json" -d '{"amount":1}'
-# 400 {"error":"request body must be a JSON array of transactions"}
-
-# gateway запущен с REQUEST_TIMEOUT=1ms
-# 504 {"error":"request timeout","accepted":0,"rejected":0,"errors":[]}
+cd gateway && REQUEST_TIMEOUT=100ms JWT_SECRET=... go run .
+curl -s -X POST "http://localhost:8080/api/transactions/bulk?workers=1" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" --data-binary @big.json        # 1000 транзакций
+# 504 {"error":"request timeout","accepted":201,"rejected":0,"errors":[]}
 ```
 
-Устройство пула описано в [ledger/README.md](ledger/README.md#пакетный-импорт).
-
-### Отчёт по категориям
+## Тесты и покрытие
 
 ```sh
-curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
-# 200 {"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[{"category":"еда","total":450}]}
+cd ledger  && go test -race ./...
+cd auth    && go test -race ./...
+cd gateway && go test -race ./...
 ```
 
-Коды: 200 - отчёт; 400 - нет `from`/`to`, неверный формат даты или `from` позже `to`; 504 - время вышло или запрос отменён.
-
-**Процент от бюджета (ledger).** `GetReportSummary` в ledger возвращает расширенный отчёт:
-
-```json
-{"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[
-  {"category":"еда","total":450,"budget":500,"percent_of_budget":90},
-  {"category":"кино","total":0,"budget":100,"percent_of_budget":0},
-  {"category":"такси","total":10}]}
-```
-
-Категории - объединение категорий с расходами за период и категорий с бюджетом, по имени по возрастанию. `budget` и `percent_of_budget` есть только у категорий
-с бюджетом (поля - указатели `*float64`, поэтому `0` не пропадает из JSON); у бюджета без расходов `total` и процент равны 0. Процент = `total / budget * 100`,
-считается в целых центах (`Money.PercentOf`) и округляется до 2 знаков, перерасход даёт больше 100. `total` - сумма расходов за период. HTTP-слой gateway
-пока переводит отчёт в свой DTO без этих полей и отдаёт прежний формат (`category`, `total`); вывод новых полей - задача gateway.
-
-Если отчёта нет в кеше, он считается конкурентно (HW9):
-
-1. Репозиторий отдаёт список категорий, по которым есть расходы за интервал (`SELECT DISTINCT category ... ORDER BY category`), и список бюджетов.
-2. Для каждой категории запускается своя горутина: она считает сумму за период (`SumByCategoryBetween`). Работа координируется через `sync.WaitGroup`.
-   Каждая горутина пишет результат в свой слот заранее выделенного среза, общего `map` и мьютекса нет; после `Wait` результаты сводятся в ответ.
-   Одновременно к БД идёт не больше 8 запросов (горутина берёт слот семафора до запроса), чтобы пул соединений не исчерпывался при сотнях категорий.
-3. Отмена `ctx` (таймаут или отключение клиента) останавливает воркеров: они проверяют контекст до работы, а запросы к БД идут с `ctx`
-   (`QueryContext`/`QueryRowContext`), поэтому pgx при отмене прерывает запрос и на стороне PostgreSQL: закрывает соединение и шлёт серверу запрос отмены (`CancelRequest`).
-   Первая ошибка воркера отменяет остальных. Метод возвращает ошибку, оборачивающую причину (`errors.Is(err, context.DeadlineExceeded)` работает),
-   а отменённый отчёт в кеш не пишется.
-4. Пока идёт расчёт, фоновая горутина на `time.Ticker` раз в 400 мс пишет в лог `report: calculating 2025-09-01..2025-09-30`.
-   В конце, при любом исходе, тикер останавливается и пишется `report: heartbeat stopped`; при отмене рядом пишется `report: calculation aborted: context deadline exceeded`.
-   Метод дожидается завершения этой горутины до возврата, поэтому ни одна горутина не переживает вызов.
-
-Суммы категорий считаются отдельными запросами, а не одним снимком: расход, добавленный во время расчёта, может попасть в одну категорию и не попасть в другую.
-Для отчёта с кешем на 30 секунд это допустимо.
-
-После расчёта категории с расходами и категории с бюджетом сводятся в один список (бюджет без расходов не требует запроса к БД).
-
-В демо `ledger/cmd/ledger` при `cache miss` отчёт считается этим же кодом, поэтому в stderr после `cache miss ...` появляется строка `report: heartbeat stopped`.
-
-### CSV (ledger)
-
-HTTP-эндпоинтов для CSV пока нет: экспорт и импорт есть на уровне сервиса ledger (`ExportTransactionsCSV`, `ImportTransactionsCSV`).
-
-- Формат: разделитель запятая, UTF-8, стандартное экранирование `encoding/csv`. Экспорт - заголовок `id,date,category,amount,description`, строки в порядке
-  `ListTransactions` (в PostgreSQL новые сверху), `date` - `YYYY-MM-DD`, `amount` с точкой и без лишних нулей (`450`, `12.5`).
-- Импорт: BOM в начале игнорируется; первая непустая строка - заголовок, колонки ищутся по имени без учёта регистра и пробелов; обязательны `date`, `category`,
-  `amount`, необязательны `description` и `id` (`id` игнорируется), лишние колонки игнорируются; пустые строки пропускаются. Не больше 1000 строк данных.
-- Ошибки файла (пустой файл, нет заголовка или обязательной колонки, повтор колонки, сломанные кавычки, больше 1000 строк) - `*ValidationError` с `Field == "file"`
-  (`csv file is empty`, `missing required column "amount"`, `too many rows: at most 1000 per file`, ...), хранилище не трогается.
-- Ошибки строк попадают в сводку `ImportSummary`, где `ImportError.Index` - номер строки файла (заголовок - строка 1, первая строка данных - 2):
-  `date must be in YYYY-MM-DD format`, `amount must be a number`, затем обычная валидация (`amount must be positive`, `category must not be empty`, ...) и отказы
-  по бюджету (`budget exceeded`). Все ошибки в одной сводке, по возрастанию строки.
-
-```csv
-date,category,amount,description
-2025-09-10,еда,450,ланч
-10.09.2025,еда,1,
-2025-09-11,еда,100,ужин
-```
-
-При бюджете 500 на «еда» строка 2 принимается, строка 3 даёт `date must be in YYYY-MM-DD format`, строка 4 - `budget exceeded`:
-сводка `Accepted: 1, Rejected: 2, Errors: [{Index: 3, ...}, {Index: 4, ...}]`.
-
-Устройство импорта и пул воркеров описаны в [ledger/README.md](ledger/README.md#csv).
-
-### Таймауты запросов
-
-Middleware `Timeout` оборачивает все маршруты, включая `/ping`: кладёт в контекст запроса `context.WithTimeout(r.Context(), timeout)` (через `r.WithContext`)
-и освобождает таймер после ответа. Дедлайн по умолчанию - 2 секунды. Значение меняется переменной окружения `REQUEST_TIMEOUT` (длительность Go):
+Юнит-тесты работают без внешних сервисов: сервис ledger - на репозиториях в памяти (`ledger.NewInMemory()`), gRPC - на `bufconn`, Redis в тестах
+`internal/app` - `miniredis`. Интеграционные тесты с PostgreSQL пропускаются, пока не задан DSN отдельной тестовой базы (таблицы очищаются перед каждым тестом):
 
 ```sh
-cd gateway
-REQUEST_TIMEOUT=50ms go run .
-```
-
-Пустая переменная означает 2 секунды. Неверное значение (`abc`, `10` без единицы) или `<= 0` - gateway не стартует и пишет причину в лог, ещё до подключения к БД
-(выбрано «упасть», чтобы опечатка не давала незаметный другой таймаут). После старта в логе `request timeout: 2s`.
-
-Когда время вышло или клиент отключился, любой endpoint отвечает `504 Gateway Timeout` и `{"error":"request timeout"}`: сервис возвращает `context.DeadlineExceeded`
-или `context.Canceled`, а общий хелпер `writeServiceError` превращает их в 504. Ошибки предметной области (409, 400) приоритетнее. Middleware сам ответ не пишет и
-handler, который не смотрит в `ctx`, не прервёт: все handler'ы передают контекст в сервис, а сервис и БД его уважают.
-
-```sh
-REQUEST_TIMEOUT=1ms go run .
-curl -i "http://localhost:8080/api/reports/summary?from=2025-08-01&to=2025-08-31"
-# HTTP/1.1 504 Gateway Timeout
-# {"error":"request timeout"}
-```
-
-В логе при этом: `report: heartbeat stopped`, `report: calculation aborted: context deadline exceeded`, `GET /api/reports/summary 504 ...`.
-
-## Тесты
-
-Тесты написаны на `testing` и `github.com/stretchr/testify`. Юнит-тесты сервиса и тесты HTTP работают на репозиториях в памяти
-(`ledger.NewInMemory()`) и не требуют PostgreSQL и Redis; глобального состояния нет, поэтому каждому тесту хватает своего экземпляра сервиса.
-В gateway есть и fake-реализация `ledger.Service`: на ней проверяются ошибки сервиса, передача контекста запроса, middleware таймаута и ответ 504.
-Тесты отчёта и middleware проверяют отсутствие утечек горутин, а гонки ловит `go test -race` (нужен cgo; на Windows без gcc его удобнее запускать в docker-образе `golang`).
-
-```sh
-cd ledger
-go test ./... -cover -coverprofile=cover.out
-go tool cover -html=cover.out -o cover.html
-
-cd ../gateway
-go test ./... -cover -coverprofile=cover.out
-go tool cover -html=cover.out -o cover.html
-```
-
-`cover.out` и `cover.html` лежат в `.gitignore`.
-
-Интеграционные тесты `ledger/internal/repository/pg` и `ledger/internal/app` пропускаются, пока не задана `LEDGER_TEST_DATABASE_URL`. Перед каждым тестом они очищают
-таблицы, поэтому им нужна отдельная база с применёнными миграциями. Пакеты с БД-тестами берут блокировку (`pg_advisory_lock`) на весь свой прогон
-(`internal/testdb`), поэтому `go test ./...` не гоняет их параллельно друг с другом:
-
-```sh
-docker compose exec db createdb -U postgres cashapp_test
+createdb -h localhost -U postgres cashapp_test
 goose -dir ./ledger/migrations postgres "postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" up
-cd ledger
-LEDGER_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" go test ./internal/repository/pg ./internal/app -cover
+cd ledger && LEDGER_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" go test -race ./...
+
+createdb -h localhost -U postgres auth_test
+cd auth && AUTH_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/auth_test?sslmode=disable" go test -race ./...
 ```
 
-Для `app` Redis поднимается внутри теста (`miniredis`), отдельный сервер не нужен. Тест `TestConcurrentAddRespectsLimit` запускает 10 параллельных
-транзакций на лимит 100 и проверяет, что принято ровно три и сумма не превысила 90. Импорт проверяют `TestImportRespectsLimitOverPg` (20 по 10 на лимит 100
-с 8 воркерами: принято 10, отказано 10, в таблице ровно 100), юнит-тесты `service/import_test.go` (в том числе отмена посреди импорта на заглушке,
-которая блокируется до `ctx.Done()`, и проверка отсутствия утечки горутин) и `gateway/internal/api/bulk_test.go`. Все они входят в обычный `go test ./...`;
-под `-race` их удобно гонять в docker: `docker run --rm -v "$PWD:/src" -w /src/ledger -e CGO_ENABLED=1 golang:1.27 go test -race ./...`.
+Что проверяется:
 
-Покрытие тестами (с `LEDGER_TEST_DATABASE_URL`):
+- **ledger**: домен и валидация; контракт-тест репозиториев (memory и pg проходят один набор); правило бюджета при параллельных вставках в PostgreSQL;
+  конкурентный отчёт (отмена, отсутствие утечек горутин); пул импорта; CSV; сброс кеша (SCAN, а не KEYS); миграции. gRPC-сервер на bufconn: все методы,
+  коды ошибок с полем валидации, частичная сводка по мягкому дедлайну. **Контрактный тест** `ledgerclient/contract_test.go`: одни и те же сценарии
+  (бюджеты, превышение, валидация, отчёт с процентом, bulk, CSV, отмена) выполняются против сервиса в процессе и против пары gRPC-сервер + клиент,
+  результаты должны совпасть. Клиент: обратный перевод кодов, `ErrUnavailable` при недоступном сервере. `cmd/ledger` (сервер, health, остановка,
+  миграции до старта), `cmd/healthcheck`; тест полноты proto: каждому методу `ledger.Service` соответствует RPC.
+- **auth**: регистрация, вход, JWT (`token`), gRPC-сервер, репозитории memory и pg.
+- **gateway**: все маршруты на сервисе в памяти и на fake-сервисе (коды 400/409/500/503/504, передача контекста, частичные сводки), JWT-middleware,
+  auth-эндпоинты на fake-клиенте, Swagger и сверка `openapi.yaml` с роутером, конфигурация из env и сборка обработчика с ledger по gRPC (`main_test.go`).
+- **arch-тесты** всех модулей: направление зависимостей; gateway импортирует из ledger только корневой пакет, `api/ledgerv1` и `ledgerclient`,
+  из auth - только `api/authv1` и `token`, и не импортирует pgx, Redis и `database/sql`.
 
-| Модуль / пакет                         | Покрытие |
-|----------------------------------------|----------|
-| `ledger`, итог по модулю               | 66.1%    |
-| `ledger` (публичный пакет)             | 100.0%   |
-| `ledger/internal/domain`               | 97.1%    |
-| `ledger/internal/service`              | 98.5%    |
-| `ledger/internal/repository/memory`    | 98.9%    |
-| `ledger/internal/repository/pg`        | 90.7% с `LEDGER_TEST_DATABASE_URL`, без нее тесты пропускаются |
-| `ledger/internal/app`                  | 100.0% с `LEDGER_TEST_DATABASE_URL`, без нее 24.0% |
-| `ledger/internal/cache`                | 97.2%    |
-| `ledger/internal/db`                   | 97.0%    |
-| `ledger/cmd/ledger`                    | 61.4%    |
-| `gateway`, итог по модулю              | 86.6%    |
-| `gateway/internal/api`                 | 99.5%    |
+Покрытие:
 
-Итог по модулю ниже, чем по пакетам, потому что в него входят `main`-пакеты (`ledger/cmd/ledger`, `gateway/main.go`), у которых тестами покрыты
-только вспомогательные функции, и `internal/testdb` с общим тестовым кодом.
+```sh
+cd ledger  && go test ./... -coverprofile=cover.out && go tool cover -func=cover.out | tail -1
+cd gateway && go test ./... -coverprofile=cover.out && go tool cover -html=cover.out -o cover.html
+```
+
+`cover.out` и `cover.html` - в `.gitignore`. Покрытие по пакетам (ledger - с `LEDGER_TEST_DATABASE_URL`):
+
+| Пакет | Покрытие |
+|-------|----------|
+| `ledger` (публичный пакет) | 100.0% |
+| `ledger/internal/service` | 98.9% |
+| `ledger/internal/repository/memory` | 98.9% |
+| `ledger/ledgerclient` | 96.3% |
+| `ledger/internal/grpcserver` | 96.2% |
+| `ledger/internal/domain` | 95.5% |
+| `ledger/internal/cache` | 94.6% |
+| `ledger/internal/app` | 91.7% |
+| `ledger/internal/repository/pg` | 90.7% |
+| `ledger/internal/grpcconv` | 90.4% |
+| `ledger`, итог по модулю без сгенерированного `api/ledgerv1` | 92.8% |
+| `ledger`, итог с `-coverpkg=./...` | 86.0% |
+| `gateway/internal/api` | 98.0% |
+| `gateway`, итог по модулю | 90.4% |
+
+Сгенерированный код `api/ledgerv1` исполняют тесты сервера и клиента, а не тесты самого пакета, поэтому итог `go tool cover -func` по ledger
+без `-coverpkg` ниже (67.2%).
+
+## Google Sheets
+
+Google-таблица с Apps Script - клиент API: вход по email и паролю, отправка трат и бюджетов, загрузка транзакций, построение отчёта с подсветкой
+перерасхода и диаграммой. Установка, туннель и меню - [sheets/README.md](sheets/README.md), примеры данных - `sheets/examples/`.
+
+## Демо
+
+[docs/demo.md](docs/demo.md): стенд, регистрация и вход, 401 без токена, загрузка 22 трат за сентябрь (из таблицы или CSV) и 6 бюджетов,
+отчёт с процентом использования бюджета и анализом трат, `cache miss`/`cache hit` в логах ledger, экспорт CSV, 409 при превышении бюджета.
+
+## Соответствие критериям итогового проекта
+
+| # | Критерий | Где сделано |
+|---|----------|-------------|
+| 1 | README и `.env`/`.env.example`; compose с db и gateway поднимается; `GET /ping` отвечает | этот README ([быстрый старт](#быстрый-старт-docker-compose)), [.env.example](.env.example), [docker-compose.yml](docker-compose.yml) (db, redis, ledger, auth, gateway с healthcheck), `GET /ping`; проверка - `scripts/compose-smoke.sh` |
+| 2 | REST API учёта: транзакции, бюджеты, отчёт; валидация и коды ошибок | `gateway/internal/api` (handlers, DTO, `respond.go`), [gateway/README.md](gateway/README.md), Swagger UI `/swagger/` |
+| 3 | PostgreSQL и миграции | `ledger/internal/repository/pg`, `ledger/migrations`, `auth/migrations` (goose, встроены в бинари, `-migrate` при старте) |
+| 4 | Кеш Redis | `ledger/internal/service/cached.go`, `ledger/internal/cache`: TTL 30 секунд, `cache hit`/`cache miss` в логе ledger, сброс `SCAN` + `DEL` после записей |
+| 5 | Конкурентность и контекст | конкурентный отчёт (`ledger/internal/service/report.go`), пул импорта (`import.go`), таймаут запроса (504), мягкий дедлайн импорта через gRPC |
+| 6 | Чистая архитектура | слои domain, repository, service, app в ledger и auth; arch-тесты `ledger/arch_test.go`, `auth/arch_test.go`, `gateway/arch_test.go` |
+| 7 | gRPC: Ledger - отдельный gRPC-сервер, Gateway - его клиент; все HTTP-эндпоинты проксируются, ошибки gRPC переводятся в HTTP-коды; ledger запущен в compose | `ledger/api/ledgerv1/ledger.proto`, `ledger/internal/grpcserver`, `ledger/cmd/ledger`, `ledger/ledgerclient` (контрактный тест), `gateway/main.go`, `gateway/internal/api/respond.go` (503), сервис `ledger` в compose; [раздел gRPC](#grpc) |
+| 8 | Секреты берутся из env; в README пример защищённого вызова | `JWT_SECRET` только из окружения или `.env` (обязателен, от 32 байт, проверяется в gateway и auth, compose без него не стартует); `.env` в `.gitignore` и `.dockerignore`; пример с `Authorization: Bearer $TOKEN` - в [быстром старте](#быстрый-старт-docker-compose) |
+| 9 | Тесты и покрытие | табличные тесты на testify во всех модулях, интеграционные с PostgreSQL, bufconn, контрактные; [Тесты и покрытие](#тесты-и-покрытие) |
+| 10 | Документация и интеграции: Swagger, CSV, Google Sheets, демо | Swagger UI (`gateway/api/openapi.yaml`), CSV-эндпоинты, [sheets/](sheets/README.md), [docs/demo.md](docs/demo.md) |
 
 ## Домашние задания
 
@@ -483,10 +407,10 @@ LEDGER_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_te
 | 2-3 | транзакции и бюджеты в памяти, проверка лимита, загрузка бюджетов из JSON |
 | 4  | интерфейс `Validatable`, `Validate()` у `Transaction` и `Budget`, `CheckValid`, валидация перед сохранением |
 | 5  | HTTP-слой gateway: DTO, маршруты `/api`, коды 400/409/500, middleware логирования и `Content-Type` |
-| 6  | unit-тесты домена и тесты HTTP через `httptest`, `ledger.Reset()`, покрытие |
+| 6  | unit-тесты домена и тесты HTTP через `httptest`, покрытие |
 | 7  | PostgreSQL и миграции goose, кеш Redis для отчёта и списка бюджетов, эндпоинт `/api/reports/summary` |
 | 8  | чистая архитектура: domain, repository, service, app; интерфейсы репозиториев и `ledger.Service`, фабрика `ledger.New`, gateway работает через интерфейс сервиса |
 | 9  | конкурентный отчёт по категориям (горутины, `sync.WaitGroup`, `ctx`), heartbeat на `time.Ticker`, middleware таймаута (504), `REQUEST_TIMEOUT` |
 | 10 | worker-pool пакетного импорта: каналы jobs/results, `sync.WaitGroup`, отдельный коллектор, счётчики на `atomic`, отмена по `ctx`, `POST /api/transactions/bulk` с частичной сводкой и 504 |
-| 11 | Docker: multi-stage Dockerfile для gateway и ledger, docker-compose со стендом db + redis + gateway, healthcheck, `depends_on` с `service_healthy`, `.dockerignore`, скрипт проверки стенда |
-| итог | ledger: отчёт с бюджетом и процентом от него, экспорт и импорт CSV на уровне сервиса, сброс кеша отчётов после записей (SCAN + DEL), встроенные миграции и `ledger.Migrate` |
+| 11 | Docker: multi-stage Dockerfile, docker-compose, healthcheck, `depends_on` с `service_healthy`, `.dockerignore`, скрипт проверки стенда |
+| итоговый проект | сервис auth (gRPC, JWT, bcrypt) и JWT-middleware в gateway; ledger - отдельный gRPC-сервер, gateway - его клиент (`ledgerclient`, частичная сводка импорта, 503); отчёт с процентом от бюджета; импорт и экспорт CSV; Swagger UI; Google Sheets; стенд compose из пяти сервисов с миграциями при старте; `.env.example`; демо-сценарий |
