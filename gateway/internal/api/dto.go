@@ -145,3 +145,22 @@ type BulkImportTimeoutResponse struct {
 	Error string `json:"error"`
 	BulkImportResponse
 }
+
+// CSVLineError - отказ по одной строке CSV-импорта; Line - номер строки файла (заголовок - 1, первая строка данных - 2).
+type CSVLineError struct {
+	Line  int    `json:"line"`
+	Error string `json:"error"`
+}
+
+// CSVImportResponse - ответ POST /api/transactions/import. Errors всегда массив, не null.
+type CSVImportResponse struct {
+	Accepted int            `json:"accepted"`
+	Rejected int            `json:"rejected"`
+	Errors   []CSVLineError `json:"errors"`
+}
+
+// CSVImportTimeoutResponse - тело 504 CSV-импорта: error плюс частичная сводка, как BulkImportTimeoutResponse.
+type CSVImportTimeoutResponse struct {
+	Error string `json:"error"`
+	CSVImportResponse
+}
