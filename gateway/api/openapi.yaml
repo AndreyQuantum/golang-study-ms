@@ -17,6 +17,8 @@ info:
       `{"error":"request timeout"}`, у пакетного импорта и импорта CSV в тело 504 добавляется частичная сводка.
     * Даты везде в формате `YYYY-MM-DD`.
 servers:
+  - url: /
+    description: Тот же gateway, с которого открыт Swagger UI
   - url: http://localhost:8080
     description: Локальный стенд (docker compose)
 security:
@@ -54,7 +56,9 @@ paths:
     get:
       tags: [service]
       summary: Swagger UI
-      description: HTML-страница Swagger UI с этой спецификацией.
+      description: |
+        HTML-страница Swagger UI с этой спецификацией (статика swagger-ui-dist@5 с CDN unpkg).
+        `GET /swagger` перенаправляет сюда (301).
       operationId: swaggerUI
       security: []
       responses:
@@ -107,7 +111,28 @@ paths:
                 id: 1
                 email: user@example.com
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: |
+            Некорректный JSON или ошибка валидации сервиса Auth (текст ошибки передаётся как есть)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                email:
+                  value:
+                    error: email is invalid
+                emptyEmail:
+                  value:
+                    error: email must not be empty
+                shortPassword:
+                  value:
+                    error: password must be at least 8 characters
+                longPassword:
+                  value:
+                    error: password must be at most 72 bytes
+                emptyBody:
+                  value:
+                    error: request body must not be empty
         '409':
           description: Пользователь с таким email уже существует
           content:
@@ -118,6 +143,8 @@ paths:
                 error: user already exists
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
 
@@ -151,9 +178,15 @@ paths:
                 token_type: Bearer
                 expires_in: 86400
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: Некорректный JSON (пустое тело, неизвестные поля, больше 1 MiB)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: request body must not be empty
         '401':
-          description: Неверный email или пароль
+          description: Неверный email или пароль (одинаковый ответ для неизвестного email и неверного пароля)
           content:
             application/json:
               schema:
@@ -162,6 +195,8 @@ paths:
                 error: invalid email or password
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
 
@@ -325,6 +360,7 @@ paths:
       summary: Импорт транзакций из CSV
       description: |
         Тело - CSV-файл (`text/csv`, UTF-8, разделитель запятая, BOM в начале допускается), до 1 MiB и до 1000 строк данных.
+        Content-Type запроса не проверяется: подойдут `text/csv`, `application/octet-stream` (`curl --data-binary @file.csv`) или его отсутствие.
         Первая строка - заголовок; колонки ищутся по имени без учёта регистра и пробелов.
         Обязательные колонки `date`, `category`, `amount`; необязательные `description` и `id` (`id` игнорируется);
         лишние колонки игнорируются, пустые строки пропускаются.
@@ -360,13 +396,36 @@ paths:
                   - line: 3
                     error: amount must be positive
         '400':
-          description: Файл пустой, нет заголовка или обязательной колонки, больше 1000 строк данных, неверный `workers`
+          description: |
+            Пустое тело, тело больше 1 MiB, неверный `workers`; ошибка файла: в нём нет заголовка (пустой или из пустых строк),
+            нет обязательной колонки, колонка повторяется, синтаксическая ошибка CSV, больше 1000 строк данных.
+            Хранилище при этом не трогается.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                error: 'missing required column: amount'
+              examples:
+                emptyBody:
+                  value:
+                    error: request body must not be empty
+                tooLarge:
+                  value:
+                    error: request body too large
+                emptyFile:
+                  value:
+                    error: csv file is empty
+                missingColumn:
+                  value:
+                    error: missing required column "amount"
+                duplicateColumn:
+                  value:
+                    error: duplicate column "date"
+                tooManyRows:
+                  value:
+                    error: 'too many rows: at most 1000 per file'
+                workers:
+                  value:
+                    error: workers must be an integer between 1 and 32
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -595,13 +654,29 @@ components:
               value:
                 error: request body must not be empty
     Unauthorized:
-      description: Нет заголовка Authorization, токен неверный или просрочен
+      description: |
+        Нет заголовка `Authorization: Bearer <jwt>` (схема без учёта регистра), токен неверный, подписан другим секретом
+        или просрочен. Причина отказа не уточняется.
+      headers:
+        WWW-Authenticate:
+          description: Схема аутентификации
+          schema:
+            type: string
+            example: Bearer
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
           example:
             error: missing or invalid token
+    AuthUnavailable:
+      description: Сервис Auth недоступен (gRPC UNAVAILABLE)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: auth service unavailable
     BudgetExceeded:
       description: Транзакция превышает бюджет категории
       content:
