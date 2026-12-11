@@ -2,7 +2,7 @@
 // примеры транзакций (-demo) и печатает бюджеты, транзакции и отчёт (дважды: cache miss, затем cache hit).
 // Работает с PostgreSQL и Redis напрямую через ledgerapp.New, без gRPC; сам сервис ledger - команда cmd/ledger.
 //
-//	go run ./cmd/demo -seed budgets.json -demo
+//	go run ./cmd/demo -demo   (по умолчанию загружает budgets.json из текущей папки; -seed "" отключает)
 package main
 
 import (
@@ -21,7 +21,7 @@ import (
 )
 
 func main() {
-	seed := flag.String("seed", "", "path to a JSON file with budgets to load into the database, e.g. budgets.json")
+	seed := flag.String("seed", "budgets.json", "path to a JSON file with budgets to load into the database (empty string disables loading)")
 	demo := flag.Bool("demo", false, "add sample transactions for the current month")
 	flag.Parse()
 

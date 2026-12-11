@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcserver"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
 )
 
 const (

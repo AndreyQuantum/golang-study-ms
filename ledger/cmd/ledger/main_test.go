@@ -15,8 +15,8 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 )
 
 func TestGRPCAddrFromEnv(t *testing.T) {

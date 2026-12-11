@@ -14,10 +14,10 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcserver"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 )
 
 // dial поднимает gRPC-сервер ledger поверх svc на bufconn и возвращает соединение с ним.
