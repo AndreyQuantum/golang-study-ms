@@ -149,6 +149,15 @@ func TestServiceReport(t *testing.T) {
 	_, err = svc.GetReportSummary(ctx, time.Time{}, svcDate)
 	var ve *ledger.ValidationError
 	assert.True(t, errors.As(err, &ve))
+
+	require.NoError(t, svc.SetBudget(ctx, ledger.Budget{Category: "food", Limit: 40}))
+	got, err = svc.GetReportSummary(ctx, svcDate, svcDate)
+	require.NoError(t, err)
+	require.Len(t, got.Categories, 1)
+	require.NotNil(t, got.Categories[0].Budget)
+	require.NotNil(t, got.Categories[0].PercentOfBudget)
+	assert.Equal(t, 40.0, *got.Categories[0].Budget)
+	assert.Equal(t, 25.0, *got.Categories[0].PercentOfBudget)
 }
 
 func TestNewWithBadDatabase(t *testing.T) {
