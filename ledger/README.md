@@ -74,7 +74,7 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 cd ledger
 go run ./cmd/ledger -migrate
 # migrations: ...
-# ledger gRPC listening on [::]:50051
+# ledger gRPC listening on 0.0.0.0:50051
 ```
 
 Сервер подключается к PostgreSQL и Redis (`ledger.New`), регистрирует `LedgerService`, health (статус `SERVING` для `""` и для `ledger.v1.LedgerService`)

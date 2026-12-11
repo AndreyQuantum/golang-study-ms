@@ -174,8 +174,8 @@ docker build -f gateway/Dockerfile -t cashapp-gateway .
 export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
 export JWT_SECRET="..."                           # одна и та же строка от 32 байт у auth и gateway (openssl rand -hex 32)
 
-cd ledger && go run ./cmd/ledger -migrate         # ledger gRPC listening on [::]:50051
-cd auth && go run ./cmd/auth -migrate             # auth gRPC listening on [::]:50052
+cd ledger && go run ./cmd/ledger -migrate         # ledger gRPC listening on 0.0.0.0:50051
+cd auth && go run ./cmd/auth -migrate             # auth gRPC listening on 0.0.0.0:50052
 cd gateway && go run .                            # gateway listening on :8080
 ```
 
