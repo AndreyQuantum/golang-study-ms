@@ -129,6 +129,12 @@ func TestDependencyDirection(t *testing.T) {
 		}
 	})
 
+	t.Run("public grpc client knows no storage and no server", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/ledgerclient", slices.Concat(infra, repos, []string{
+			module + "/internal/app", module + "/internal/service", module + "/internal/grpcserver",
+		})...)
+	})
+
 	t.Run("generated api depends only on protobuf and grpc", func(t *testing.T) {
 		for _, imp := range pkgs["/api/ledgerv1"] {
 			if strings.HasPrefix(imp, module) {
