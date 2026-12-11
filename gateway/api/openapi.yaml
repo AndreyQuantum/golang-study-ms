@@ -15,6 +15,8 @@ info:
     * Неизвестный путь - 404 `{"error":"not found"}`, неподдерживаемый метод - 405 `{"error":"method not allowed"}`.
     * Время обработки ограничено `REQUEST_TIMEOUT` (по умолчанию 2 секунды); при таймауте или отключении клиента - 504
       `{"error":"request timeout"}`, у пакетного импорта и импорта CSV в тело 504 добавляется частичная сводка.
+    * Данные обслуживает сервис Ledger, вход - сервис Auth (оба за gRPC); если сервис недоступен - 503
+      `{"error":"ledger service unavailable"}` или `{"error":"auth service unavailable"}`.
     * Даты везде в формате `YYYY-MM-DD`.
 servers:
   - url: /
@@ -240,6 +242,8 @@ paths:
           $ref: '#/components/responses/BudgetExceeded'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
     get:
@@ -271,6 +275,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
 
@@ -342,6 +348,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           description: Время вышло или клиент отключился; частичная сводка (уже принятые элементы остаются в базе)
           content:
@@ -430,6 +438,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           description: Время вышло или клиент отключился; частичная сводка (уже принятые строки остаются в базе)
           content:
@@ -473,6 +483,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
 
@@ -509,6 +521,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
     get:
@@ -534,6 +548,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
 
@@ -613,6 +629,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/Timeout'
 
@@ -669,6 +687,14 @@ components:
             $ref: '#/components/schemas/Error'
           example:
             error: missing or invalid token
+    LedgerUnavailable:
+      description: Сервис Ledger недоступен (gRPC UNAVAILABLE)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: ledger service unavailable
     AuthUnavailable:
       description: Сервис Auth недоступен (gRPC UNAVAILABLE)
       content:

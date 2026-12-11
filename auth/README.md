@@ -105,6 +105,11 @@ docker build -f auth/Dockerfile -t cashapp-auth .
 docker run --rm -p 50052:50052 -e DATABASE_URL=... -e JWT_SECRET=... cashapp-auth -migrate
 ```
 
+В образе, кроме `/app/auth`, лежит `/app/healthcheck` - проверка `grpc.health.v1` из модуля ledger (`ledger/cmd/healthcheck`, отдельная стадия сборки
+берёт только её исходники и `ledger/go.mod`): `HEALTHCHECK` вызывает `/app/healthcheck -addr localhost:50052`. В стенде compose сервис `auth`
+стартует с `-migrate`, ждёт `healthy` у `db`, получает `JWT_SECRET` из `.env` (без него compose не запускается), а gateway ждёт `healthy` у auth
+(см. [быстрый старт](../README.md#быстрый-старт-docker-compose) в корневом README).
+
 ## Пример вызова (grpcurl)
 
 Reflection включён, proto-файлы не нужны:

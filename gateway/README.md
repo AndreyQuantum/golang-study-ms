@@ -1,46 +1,53 @@
 # Gateway
 
-HTTP-шлюз (chi) поверх пакета `ledger`: транзакции, бюджеты, отчёт с процентом от бюджета, пакетный импорт, импорт и экспорт CSV.
-Данные хранятся в PostgreSQL, отчёты кешируются в Redis на 30 секунд. Gateway работает только с интерфейсом `ledger.Service` и ничего не знает про базы данных.
+HTTP-шлюз (chi): транзакции, бюджеты, отчёт с процентом от бюджета, пакетный импорт, импорт и экспорт CSV. Все эти запросы gateway проксирует
+в сервис ledger по gRPC (`ledger.v1.LedgerService`) через клиент `ledgerclient`, который реализует интерфейс `ledger.Service`; с PostgreSQL и Redis
+gateway сам не работает (их использует ledger).
 Регистрация и вход идут в сервис Auth по gRPC (`auth.v1.AuthService`), а JWT на защищённых маршрутах gateway проверяет сам, локально, общим секретом `JWT_SECRET`.
 Документация API - Swagger UI на `/swagger/` (спецификация [api/openapi.yaml](api/openapi.yaml)).
 
 ## Запуск
 
-1. Поднять PostgreSQL и Redis: `docker compose up -d db redis` из корня репозитория (или `docker run`, см. [ledger/README.md](../ledger/README.md)).
-2. Установить goose и применить миграции из корня репозитория:
-
-```sh
-go install github.com/pressly/goose/v3/cmd/goose@latest
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
-goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
-```
-
-3. Запустить gateway (ledger-демо при желании запускается до него, см. [ledger/README.md](../ledger/README.md)):
+Gateway нужны два gRPC-сервиса: ledger ([ledger/README.md](../ledger/README.md)) и auth ([auth/README.md](../auth/README.md)). Проще всего поднять весь стенд
+через compose из корня репозитория ([быстрый старт](../README.md#быстрый-старт-docker-compose)). Локально, когда ledger и auth уже запущены:
 
 ```sh
 cd gateway
-go run .
+JWT_SECRET="<тот же, что у auth, от 32 байт>" go run .
+# gateway config: http_addr=:8080 ledger_addr=localhost:50051 auth_addr=localhost:50052 request_timeout=2s jwt_secret=<64 bytes>
+# ledger gRPC: localhost:50051, auth gRPC: localhost:50052
+# gateway listening on :8080
 ```
 
-Подключение настраивается переменными `DATABASE_URL` (или `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME`) и
-`REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD`; таймаут запроса - `REQUEST_TIMEOUT` (по умолчанию `2s`, см. ниже). Если PostgreSQL или Redis недоступны, сервис завершается с понятной ошибкой.
-Для регистрации и входа нужен запущенный сервис Auth ([auth/README.md](../auth/README.md)) с тем же `JWT_SECRET`, что у gateway (не короче 32 байт):
-gateway выдаёт токены через Auth, а проверяет их сам этим секретом. Адрес Auth и секрет gateway читает из окружения в `main.go` (переменные - в корневом README).
-Запуск в Docker (сервисы `db`, `redis`, `gateway` в compose, образ собирается из корня репозитория): раздел [Docker](../README.md#docker) в корневом README.
-Откатить миграции: `goose -dir ./ledger/migrations postgres "$DATABASE_URL" down`.
+| Переменная        | По умолчанию      | Описание |
+|-------------------|-------------------|----------|
+| `JWT_SECRET`      | —                 | **обязателен**, не короче 32 байт, тот же, что у auth: gateway выдаёт токены через auth, а проверяет их сам этим секретом |
+| `LEDGER_ADDR`     | `localhost:50051` | адрес gRPC ledger |
+| `AUTH_ADDR`       | `localhost:50052` | адрес gRPC auth |
+| `HTTP_ADDR`       | `:8080`           | адрес HTTP-сервера |
+| `REQUEST_TIMEOUT` | `2s`              | таймаут запроса (см. ниже) |
+
+Без `JWT_SECRET`, с коротким секретом или неверным `REQUEST_TIMEOUT` gateway не стартует и пишет причину в лог; сам секрет в лог не попадает (только длина).
+Соединения gRPC ленивые, поэтому gateway стартует и без ledger и auth: пока сервис не запущен, запросы к нему получают 503
+(`{"error":"ledger service unavailable"}`, `{"error":"auth service unavailable"}`), а после его запуска работают без перезапуска gateway.
+SIGINT или SIGTERM: сервер дожидается текущих запросов (`Shutdown`), закрывает gRPC-соединения и пишет `gateway stopped`.
+Образ: `docker build -f gateway/Dockerfile -t cashapp-gateway .` из корня репозитория.
 
 ## Как gateway получает сервис
 
 ```go
-svc, closeFn, err := ledger.New(ctx)   // подключение к PostgreSQL и Redis, ctx доходит до Ping
-if err != nil { log.Fatalf(...) }
-defer closeFn()
-srv := &http.Server{Handler: api.NewRouter(svc,
-	api.WithTimeout(2*time.Second),
-	api.WithAuth(authv1.NewAuthServiceClient(authConn), []byte(os.Getenv("JWT_SECRET"))),
+ledgerConn, err := grpc.NewClient(cfg.LedgerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+authConn, err := grpc.NewClient(cfg.AuthAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+svc := ledgerclient.New(ledgerConn)          // ledger.Service поверх gRPC
+srv := &http.Server{Addr: cfg.HTTPAddr, Handler: api.NewRouter(svc,
+	api.WithTimeout(cfg.RequestTimeout),
+	api.WithAuth(authv1.NewAuthServiceClient(authConn), []byte(cfg.JWTSecret)),
 )}
 ```
+
+`ledgerclient` возвращает те же доменные ошибки, что сервис в процессе (`ledger.ErrBudgetExceeded`, `*ledger.ValidationError`, `context.DeadlineExceeded`),
+поэтому handlers не знают, что ledger живёт в другом процессе: в тестах роутер собирают на `ledger.NewInMemory()`, в `main.go` - на gRPC-клиенте.
+Что это одно и то же поведение, проверяет контрактный тест `ledger/ledgerclient/contract_test.go`.
 
 `api.NewRouter(svc, opts...)` создаёт `Handler` с полем `svc ledger.Service`, а обработчики - его методы. Опции:
 
@@ -52,17 +59,27 @@ srv := &http.Server{Handler: api.NewRouter(svc,
 Без `WithAuth` маршрутов `/api/auth` нет и токен не проверяется - так собирают роутер юнит-тесты (`NewRouter(svc)`); gateway `main.go` передаёт `WithAuth` всегда.
 `WithAuth(nil, ...)` - ошибка конфигурации: `NewRouter` паникует, защита молча не выключается. Пустой секрет тоже не выключает проверку - любой токен получит 401.
 
-В gateway нет импортов `database/sql`, pgx, Redis, `ledger/internal/...` и `auth/internal/...` (internal-пакеты Go запрещает для другого модуля); из модуля auth
-разрешены только `auth/api/authv1` (gRPC-контракт) и `auth/token` (проверка JWT). Это проверяет `gateway/arch_test.go`, в том числе для импортов тестов. Типы `ledger.Transaction`, `ledger.Budget`,
+В gateway нет импортов `database/sql`, pgx, Redis, `ledger/internal/...` и `auth/internal/...` (internal-пакеты Go запрещает для другого модуля); из модуля ledger
+разрешены только корневой пакет `ledger` (интерфейс и типы), `ledger/api/ledgerv1` и `ledger/ledgerclient`, из модуля auth - только `auth/api/authv1`
+(gRPC-контракт) и `auth/token` (проверка JWT). Это проверяет `gateway/arch_test.go`, в том числе для импортов тестов. Типы `ledger.Transaction`, `ledger.Budget`,
 `ledger.ValidationError` и `ledger.ErrBudgetExceeded` - алиасы публичного пакета `ledger`. Прежние маршруты сохранили контракт (коды, формат `{"error":"..."}`, DTO);
 в итоговом проекте добавились аутентификация, CSV, Swagger и поля `budget`/`percent_of_budget` в отчёте.
 
 ### Контекст и отмена
 
-В каждый вызов сервиса уходит контекст запроса `r.Context()` с дедлайном от middleware `Timeout`. Если клиент отключился или время вышло, работа с БД отменяется
-и запрос завершается ответом 504. Раньше записи и списки шли с `context.Background()` и таймаутом 5 секунд, а в HW8 таймаут 5 секунд стоял в каждом handler;
+В каждый вызов сервиса уходит контекст запроса `r.Context()` с дедлайном от middleware `Timeout`; `ledgerclient` передаёт этот дедлайн в gRPC-вызов,
+и ledger отменяет работу с БД. Если клиент отключился или время вышло, запрос завершается ответом 504. Раньше записи и списки шли с `context.Background()` и таймаутом 5 секунд, а в HW8 таймаут 5 секунд стоял в каждом handler;
 теперь единственный источник дедлайна - middleware. Ошибки сервиса превращает в HTTP-ответ один хелпер `writeServiceError` (`respond.go`):
-`ErrBudgetExceeded` - 409, `*ValidationError` - 400, `context.DeadlineExceeded`/`context.Canceled` (и просроченный контекст запроса) - 504, остальное - 500.
+`ErrBudgetExceeded` - 409, `*ValidationError` - 400, `context.DeadlineExceeded`/`context.Canceled` (и просроченный контекст запроса) - 504,
+ledger недоступен (`ledgerclient.ErrUnavailable` или код gRPC `UNAVAILABLE`) - 503 `{"error":"ledger service unavailable"}`, остальное - 500.
+
+| Код gRPC от ledger | Ошибка после `ledgerclient` | HTTP |
+|--------------------|-----------------------------|------|
+| `INVALID_ARGUMENT` | `*ledger.ValidationError` (поле из `google.rpc.BadRequest`) | 400, текст ошибки |
+| `FAILED_PRECONDITION` | `ledger.ErrBudgetExceeded` | 409 `budget exceeded` |
+| `DEADLINE_EXCEEDED`, `CANCELED` | `context.DeadlineExceeded`, `context.Canceled` | 504 `request timeout` |
+| `UNAVAILABLE` | `ledgerclient.ErrUnavailable` | 503 `ledger service unavailable` |
+| прочее (`INTERNAL`, ...) | ошибка с текстом `ledger: ...` | 500 `internal server error`, подробности в логе |
 
 ## Таймауты запросов
 
@@ -70,7 +87,7 @@ Middleware `Timeout(d)` оборачивает все маршруты, вклю
 Меняется переменной окружения `REQUEST_TIMEOUT` (длительность Go: `50ms`, `2s`, `1m`): `REQUEST_TIMEOUT=50ms go run .`. Пустое значение - 2 секунды;
 неверное или `<= 0` - gateway не стартует и пишет причину в лог. При превышении таймаута или отключении клиента любой endpoint отвечает
 `504 Gateway Timeout` и `{"error":"request timeout"}`. Handler, который не смотрит в `ctx`, middleware не прервёт. Подробности и пример с `curl` -
-в [корневом README](../README.md#таймауты-запросов).
+в [корневом README](../README.md#как-устроен-ledger).
 
 ## Эндпоинты
 
@@ -130,7 +147,7 @@ Email и пароль проверяет сервис Auth (email коррект
 Категории - объединение категорий с расходами за период и категорий с бюджетом, по имени. `budget` и `percent_of_budget` есть только у категорий с бюджетом
 (в DTO это `*float64`, поэтому 0 не пропадает); у бюджета без расходов `total` и процент равны 0; процент = `total / budget * 100`, 2 знака, перерасход - больше 100.
 Нет параметра, неверный формат даты или `from` позже `to` — 400; время вышло или запрос отменён — 504; ошибки хранилища — 500.
-Если отчёта нет в кеше, ledger считает его конкурентно (горутина на категорию, heartbeat в логе), см. [корневой README](../README.md#отчёт-по-категориям).
+Если отчёта нет в кеше, ledger считает его конкурентно (горутина на категорию, heartbeat в логе), см. [ledger/README.md](../ledger/README.md#отчёт).
 
 ### Пакетный импорт
 
@@ -142,7 +159,8 @@ Email и пароль проверяет сервис Auth (email коррект
 элементы с неверной датой отклоняются в gateway и в ledger не уходят, но индексы остаются исходными. `errors` - всегда массив. Тексты ошибок те же, что у одиночного endpoint;
 неожиданная ошибка хранилища по элементу выдаётся как `internal error` (подробности в логе). Ошибки самого вызова идут через общий `writeServiceError` (400, 500).
 При таймауте или отключении клиента ответ 504 `{"error":"request timeout","accepted":N,"rejected":M,"errors":[...]}` содержит частичную сводку; для больших пакетов поднимите `REQUEST_TIMEOUT`.
-Подробнее - в [корневом README](../README.md#пакетный-импорт).
+Через gRPC частичная сводка доходит благодаря мягкому дедлайну `soft_timeout_ms`, который `ledgerclient` передаёт ledger
+(90% оставшегося времени): ledger прерывает импорт чуть раньше дедлайна вызова и успевает вернуть сводку. Подробнее - в [ledger/README.md](../ledger/README.md#grpc).
 
 ### Импорт и экспорт CSV
 
@@ -151,7 +169,7 @@ Email и пароль проверяет сервис Auth (email коррект
 
 `POST /api/transactions/import?workers=N` - тело CSV-файл до 1 MiB и до 1000 строк данных; Content-Type не проверяется (`text/csv`, `application/octet-stream` или без него).
 Формат: первая строка - заголовок, колонки по имени без учёта регистра и пробелов, обязательные `date`, `category`, `amount`, необязательные `description` и `id`
-(игнорируется), BOM и пустые строки допускаются (подробнее - в [корневом README](../README.md#csv-ledger)). `workers` - как у bulk (по умолчанию 4, от 1 до 32).
+(игнорируется), BOM и пустые строки допускаются (подробнее - в [ledger/README.md](../ledger/README.md#csv)). `workers` - как у bulk (по умолчанию 4, от 1 до 32).
 
 Ответ 200 и при частичных отказах: `{"accepted":1,"rejected":1,"errors":[{"line":3,"error":"amount must be positive"}]}`. `line` - номер строки файла (заголовок - 1,
 первая строка данных - 2), `errors` - всегда массив, отсортирован по `line`. Тексты те же, что у одиночного endpoint (`date must be in YYYY-MM-DD format`, `amount must be a number`,
@@ -204,16 +222,17 @@ curl -o transactions.csv http://localhost:8080/api/transactions/export.csv -H "A
 curl http://localhost:8080/swagger/openapi.yaml
 ```
 
-Второй запрос отчёта подряд берётся из Redis: в логе gateway видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger сбрасывает все ключи `report:summary:*`, и следующий запрос снова считается.
+Второй запрос отчёта подряд берётся из Redis: в логе ledger видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger сбрасывает все ключи `report:summary:*`, и следующий запрос снова считается.
 
 ## Тесты
 
 ```sh
 cd gateway
-go test ./... -cover
+go test -race ./...
+go test ./... -coverprofile=cover.out && go tool cover -func=cover.out | tail -1
 ```
 
-Тесты gateway не требуют PostgreSQL и Redis. Большинство строит роутер на `ledger.NewInMemory()` (сервис на репозиториях в памяти), поэтому каждому тесту хватает
+Тесты gateway не требуют PostgreSQL, Redis и запущенных ledger и auth. Большинство строит роутер на `ledger.NewInMemory()` (сервис на репозиториях в памяти), поэтому каждому тесту хватает
 своего экземпляра и глобального сброса нет. Отдельный fake-сервис (`fake_test.go`) проверяет, что ошибки сервиса превращаются в 500, 409, 400 и 504 и что
 в сервис уходит контекст запроса с дедлайном не больше 2 секунд для всех пяти эндпоинтов. `middleware_test.go` проверяет `Timeout`: дедлайн в контексте,
 504 на каждом endpoint при медленном сервисе, отмену клиентом и отсутствие утечки горутин.
@@ -226,4 +245,7 @@ go test ./... -cover
 `auth_test.go` - регистрация и вход на fake-клиенте `authv1.AuthServiceClient` (`auth_fake_test.go`): ответы, все коды gRPC -> HTTP, строгий разбор тела, таймаут.
 `jwt_test.go` - `RequireJWT` таблицей (нет заголовка, другая схема, мусор, чужой секрет, просроченный, валидный в любом регистре схемы), 401 на каждом защищённом маршруте
 (полнота списка сверяется с роутером через `chi.Walk`), публичные `/ping`, `/swagger`, `/api/auth/*`, пользователь в контексте и `user=` в логе. Токены выпускаются
-`token.NewIssuer` с секретом из 32+ байт. `swagger_test.go` и `openapi_test.go` - маршруты Swagger и соответствие спецификации роутеру.
+`token.NewIssuer` с секретом из 32+ байт. `swagger_test.go` и `openapi_test.go` - маршруты Swagger и соответствие спецификации роутеру (в том числе ответ 503 у защищённых методов).
+`fake_test.go` проверяет 503 `ledger service unavailable` на всех эндпоинтах, включая bulk и CSV. `main_test.go` (корень модуля) - конфигурация из env таблицей
+(значения по умолчанию, обязательный и короткий `JWT_SECRET`, `REQUEST_TIMEOUT`, секрет не попадает в строку конфигурации) и сборка обработчика `newHandler`
+с настоящим gRPC-клиентом: fake-сервер ledger на случайном порту, `/ping`, 401 без токена, бюджеты через gRPC, 503 при остановленном ledger и auth.

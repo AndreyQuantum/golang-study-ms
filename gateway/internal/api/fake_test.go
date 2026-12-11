@@ -13,8 +13,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
 )
 
 // fakeService - ledger.Service с настраиваемой ошибкой; запоминает ctx последнего вызова.
@@ -256,4 +259,30 @@ func TestValidationErrorWinsOverContext(t *testing.T) {
 	svc := &fakeService{err: errors.Join(ve, context.DeadlineExceeded)}
 	rec := do(t, svc, http.MethodPost, "/api/transactions", allEndpoints[0].body)
 	requireJSON(t, rec, http.StatusBadRequest)
+}
+
+// Ledger за gRPC может быть недоступен (не запущен, перезапускается): это 503, а не 500.
+func TestLedgerUnavailableMapsToServiceUnavailable(t *testing.T) {
+	errs := map[string]error{
+		"client error":        fmt.Errorf("%w: %w", ledgerclient.ErrUnavailable, status.Error(codes.Unavailable, "connection refused")),
+		"wrapped sentinel":    fmt.Errorf("call: %w", ledgerclient.ErrUnavailable),
+		"bare grpc status":    status.Error(codes.Unavailable, "connection refused"),
+		"wrapped grpc status": fmt.Errorf("ledger: %w", status.Error(codes.Unavailable, "no connection")),
+	}
+	endpoints := append(append([]endpoint{}, allEndpoints...),
+		endpoint{"bulk", http.MethodPost, "/api/transactions/bulk", `[{"amount":1,"category":"x","date":"2025-09-10"}]`},
+		endpoint{"csv import", http.MethodPost, "/api/transactions/import", "date,category,amount\n2025-09-10,x,1\n"},
+		endpoint{"csv export", http.MethodGet, "/api/transactions/export.csv", ""},
+	)
+	for _, ep := range endpoints {
+		for name, cause := range errs {
+			t.Run(ep.name+"/"+name, func(t *testing.T) {
+				captureLog(t)
+				svc := &fakeService{err: cause}
+				rec := do(t, svc, ep.method, ep.path, ep.body)
+				requireJSON(t, rec, http.StatusServiceUnavailable)
+				assert.JSONEq(t, `{"error":"ledger service unavailable"}`, rec.Body.String())
+			})
+		}
+	}
 }

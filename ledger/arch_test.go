@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,6 +86,14 @@ func TestDependencyDirection(t *testing.T) {
 		module + "/migrations",
 	}
 	repos := []string{module + "/internal/repository/memory", module + "/internal/repository/pg"}
+	transport := []string{
+		"google.golang.org/grpc",
+		"google.golang.org/protobuf",
+		module + "/api",
+		module + "/internal/grpcserver",
+		module + "/internal/grpcconv",
+		module + "/ledgerclient",
+	}
 
 	t.Run("domain depends on nothing of ledger", func(t *testing.T) {
 		for _, imp := range pkgs["/internal/domain"] {
@@ -92,7 +101,7 @@ func TestDependencyDirection(t *testing.T) {
 				t.Errorf("domain импортирует %q", imp)
 			}
 		}
-		requireNoImports(t, pkgs, "/internal/domain", infra...)
+		requireNoImports(t, pkgs, "/internal/domain", append(append([]string{}, infra...), transport...)...)
 	})
 
 	t.Run("repositories depend only on domain", func(t *testing.T) {
@@ -106,12 +115,33 @@ func TestDependencyDirection(t *testing.T) {
 		}
 	})
 
-	t.Run("service knows no storage", func(t *testing.T) {
-		requireNoImports(t, pkgs, "/internal/service", append(append([]string{}, infra...), repos...)...)
+	t.Run("service knows no storage and no gRPC", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/internal/service", slices.Concat(infra, repos, transport)...)
 	})
 
 	t.Run("public package is a thin entry point", func(t *testing.T) {
-		requireNoImports(t, pkgs, "", append(append([]string{}, infra...), repos...)...)
+		requireNoImports(t, pkgs, "", slices.Concat(infra, repos, transport)...)
+	})
+
+	t.Run("grpc server and converters know no storage", func(t *testing.T) {
+		for _, pkg := range []string{"/internal/grpcserver", "/internal/grpcconv"} {
+			requireNoImports(t, pkgs, pkg, slices.Concat(infra, repos, []string{module + "/internal/app", module + "/ledgerclient"})...)
+		}
+	})
+
+	t.Run("public grpc client knows no storage and no server", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/ledgerclient", slices.Concat(infra, repos, []string{
+			module + "/internal/app", module + "/internal/service", module + "/internal/grpcserver",
+		})...)
+	})
+
+	t.Run("generated api depends only on protobuf and grpc", func(t *testing.T) {
+		for _, imp := range pkgs["/api/ledgerv1"] {
+			if strings.HasPrefix(imp, module) {
+				t.Errorf("api/ledgerv1 импортирует %q", imp)
+			}
+		}
+		requireNoImports(t, pkgs, "/api/ledgerv1", infra...)
 	})
 
 	t.Run("migrations embed only sql files", func(t *testing.T) {

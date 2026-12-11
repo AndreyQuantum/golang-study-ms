@@ -1,3 +1,10 @@
+// Команда ledger - gRPC-сервис Ledger (ledger.v1.LedgerService): бюджеты, транзакции, отчёт, пакетный импорт и CSV.
+//
+// Сервис собирается фабрикой ledger.New: PostgreSQL (DATABASE_URL или DB_*) и Redis (REDIS_ADDR, REDIS_DB, REDIS_PASSWORD),
+// поэтому логи кеша отчёта (cache hit / cache miss) пишет этот процесс. Адрес gRPC - LEDGER_GRPC_ADDR (по умолчанию :50051).
+// Флаг -migrate применяет встроенные миграции (ledger.Migrate) перед стартом. Кроме LedgerService сервер отдаёт
+// grpc.health.v1 (SERVING) и reflection (для grpcurl). SIGINT/SIGTERM останавливают сервер штатно: health переходит
+// в NOT_SERVING, текущие вызовы дорабатывают (GracefulStop, не дольше shutdownTimeout), соединения закрываются.
 package main
 
 import (
@@ -5,177 +12,93 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
-	"math"
+	"net"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/grpcserver"
 )
 
+const (
+	// DefaultGRPCAddr - адрес gRPC-сервера по умолчанию.
+	DefaultGRPCAddr = ":50051"
+	// shutdownTimeout - сколько ждать завершения текущих вызовов при остановке.
+	shutdownTimeout = 10 * time.Second
+	// initTimeout - сколько ждать миграций и подключения к PostgreSQL и Redis при старте.
+	initTimeout = 30 * time.Second
+)
+
+// deps - внешние зависимости run: в main - настоящие (PostgreSQL и Redis), в тестах - в памяти.
+type deps struct {
+	migrate    func(ctx context.Context) error
+	newService func(ctx context.Context) (ledger.Service, func() error, error)
+}
+
 func main() {
-	seed := flag.String("seed", "", "path to a JSON file with budgets to load into the database, e.g. budgets.json")
-	demo := flag.Bool("demo", false, "add sample transactions for the current month")
-	flag.Parse()
-
-	fmt.Println("Ledger service started")
-	demoCheckValid()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	svc, closeFn, err := ledger.New(ctx)
-	if err != nil {
-		log.Fatalf("init ledger: %v\ncheck that PostgreSQL and Redis are running, DATABASE_URL / DB_* / REDIS_* are correct and migrations are applied (goose up)", err)
-	}
-	if err := run(ctx, svc, *seed, *demo); err != nil {
-		log.Printf("%v", err)
-		if cerr := closeFn(); cerr != nil {
-			log.Printf("close ledger: %v", cerr)
-		}
-		os.Exit(1)
-	}
-	if err := closeFn(); err != nil {
-		log.Printf("close ledger: %v", err)
-	}
-}
-
-func run(ctx context.Context, svc ledger.Service, seed string, demo bool) error {
-	if seed != "" {
-		if err := seedBudgets(ctx, svc, seed); err != nil {
-			return fmt.Errorf("seed budgets: %w", err)
-		}
-	}
-
-	if demo {
-		runDemo(ctx, svc)
-	}
-
-	printBudgets(ctx, svc)
-	printTransactions(ctx, svc)
-	printReport(ctx, svc)
-	return nil
-}
-
-func demoCheckValid() {
-	fmt.Println("\n== CheckValid: одна функция, разные типы")
-	date := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-	items := []struct {
-		name string
-		v    ledger.Validatable
-	}{
-		{"Transaction (валидная)", ledger.Transaction{Amount: 100, Category: "food", Date: date}},
-		{"Transaction (amount = NaN)", ledger.Transaction{Amount: math.NaN(), Category: "food", Date: date}},
-		{"Budget (валидный)", ledger.Budget{Category: "food", Limit: 5000}},
-		{"Budget (лимит 0)", ledger.Budget{Category: "food", Limit: 0}},
-	}
-	for _, it := range items {
-		if err := ledger.CheckValid(it.v); err != nil {
-			fmt.Printf("%-27s -> ошибка: %v\n", it.name, err)
-			continue
-		}
-		fmt.Printf("%-27s -> OK\n", it.name)
-	}
-	fmt.Println()
-}
-
-func seedBudgets(ctx context.Context, svc ledger.Service, path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open budgets file: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	budgets, err := domain.ParseBudgets(f)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
-	}
-	for _, b := range budgets {
-		if err := svc.SetBudget(ctx, b); err != nil {
-			return fmt.Errorf("set budget %q: %w", b.Category, err)
-		}
-	}
-	fmt.Printf("Загружено бюджетов из %s: %d\n", path, len(budgets))
-	return nil
-}
-
-func runDemo(ctx context.Context, svc ledger.Service) {
-	now := time.Now().UTC()
-	day := func(d int) time.Time {
-		return time.Date(now.Year(), now.Month(), d, 0, 0, 0, 0, time.UTC)
-	}
-	steps := []struct {
-		title string
-		tx    ledger.Transaction
-	}{
-		{"в пределах лимита", ledger.Transaction{Amount: 450.50, Category: "food", Description: "Продукты", Date: day(1)}},
-		{"превышает лимит", ledger.Transaction{Amount: 4800, Category: "food", Description: "Ресторан", Date: day(2)}},
-		{"категория без бюджета", ledger.Transaction{Amount: 10000, Category: "health", Description: "Стоматолог", Date: day(3)}},
-		{"невалидная (отрицательная сумма)", ledger.Transaction{Amount: -500, Category: "food", Description: "Возврат", Date: day(4)}},
-	}
-	for _, s := range steps {
-		fmt.Printf("\n== Демо: %s\n", s.title)
-		addTransaction(ctx, svc, s.tx)
-	}
-}
-
-func addTransaction(ctx context.Context, svc ledger.Service, tx ledger.Transaction) {
-	_, err := svc.AddTransaction(ctx, tx)
-	var ve *ledger.ValidationError
-	switch {
-	case err == nil:
-		fmt.Printf("OK: %q (%s, %.2f) добавлена\n", tx.Description, tx.Category, tx.Amount)
-	case errors.Is(err, ledger.ErrBudgetExceeded):
-		fmt.Printf("ОТКАЗ: %q не добавлена: %v\n", tx.Description, err)
-	case errors.As(err, &ve):
-		fmt.Printf("ОТКАЗ (валидация): %q не добавлена: %v\n", tx.Description, err)
-	default:
-		fmt.Printf("ОШИБКА: %q: %v\n", tx.Description, err)
-	}
-}
-
-func printBudgets(ctx context.Context, svc ledger.Service) {
-	budgets, err := svc.ListBudgets(ctx)
-	if err != nil {
-		log.Printf("list budgets: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:], os.Getenv, deps{migrate: ledger.Migrate, newService: ledger.New}, nil)
+	stop()
+	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
-	fmt.Println("\nБюджеты:")
-	for _, b := range budgets {
-		fmt.Printf("  %-13s %8.2f\n", b.Category, b.Limit)
-	}
-}
-
-func printTransactions(ctx context.Context, svc ledger.Service) {
-	txs, err := svc.ListTransactions(ctx)
 	if err != nil {
-		log.Printf("list transactions: %v", err)
-		return
+		log.Fatalf("ledger: %v", err)
 	}
-	fmt.Println("\nТранзакции:")
-	for _, t := range txs {
-		fmt.Printf("#%d | %s | %-13s | %8.2f | %s\n",
-			t.ID, t.Date.Format("2006-01-02"), t.Category, t.Amount, t.Description)
-	}
+	log.Println("ledger stopped")
 }
 
-func printReport(ctx context.Context, svc ledger.Service) {
-	now := time.Now().UTC()
-	from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	to := from.AddDate(0, 1, -1)
+// grpcAddrFromEnv - адрес gRPC-сервера из LEDGER_GRPC_ADDR.
+func grpcAddrFromEnv(getenv func(string) string) string {
+	if v := getenv("LEDGER_GRPC_ADDR"); v != "" {
+		return v
+	}
+	return DefaultGRPCAddr
+}
 
-	fmt.Printf("\nОтчет за %s - %s (запрашиваем дважды, смотрите cache miss / cache hit в логе):\n",
-		from.Format("2006-01-02"), to.Format("2006-01-02"))
-	for range 2 {
-		report, err := svc.GetReportSummary(ctx, from, to)
-		if err != nil {
-			log.Printf("report summary: %v", err)
-			return
+// run запускает сервис и блокируется до отмены ctx. ready (если не nil) получает адрес, на котором слушает сервер.
+func run(ctx context.Context, args []string, getenv func(string) string, d deps, ready func(net.Addr)) error {
+	fs := flag.NewFlagSet("ledger", flag.ContinueOnError)
+	migrate := fs.Bool("migrate", false, "apply embedded database migrations before start")
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(os.Stderr)
+			fs.PrintDefaults()
 		}
-		fmt.Printf("  итого: %.2f\n", report.Total)
-		for _, c := range report.Categories {
-			fmt.Printf("  %-13s %8.2f\n", c.Category, c.Total)
+		return err
+	}
+	addr := grpcAddrFromEnv(getenv)
+
+	initCtx, cancelInit := context.WithTimeout(ctx, initTimeout)
+	defer cancelInit()
+	if *migrate {
+		if err := d.migrate(initCtx); err != nil {
+			return err
 		}
 	}
+	svc, closeFn, err := d.newService(initCtx)
+	if err != nil {
+		return fmt.Errorf("init: %w\ncheck that PostgreSQL and Redis are running, DATABASE_URL / DB_* / REDIS_* are correct and migrations are applied (-migrate)", err)
+	}
+	cancelInit()
+	defer func() {
+		if err := closeFn(); err != nil {
+			log.Printf("close ledger: %v", err)
+		}
+	}()
+
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	log.Printf("ledger gRPC listening on %s", lis.Addr())
+	if ready != nil {
+		ready(lis.Addr())
+	}
+	return grpcserver.NewGRPCServer(svc).Serve(ctx, lis, shutdownTimeout)
 }

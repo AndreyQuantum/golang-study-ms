@@ -11,3 +11,4 @@ docker-compose.yml
 README.md
 **/README.md
 scripts
+.env
