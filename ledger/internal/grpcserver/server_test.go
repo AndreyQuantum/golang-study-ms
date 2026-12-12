@@ -287,7 +287,7 @@ func TestCSV(t *testing.T) {
 	assert.Equal(t, int64(3), s.GetRejected())
 	want := []*ledgerv1.ImportError{
 		{Index: 3, Kind: ledgerv1.ImportErrorKind_IMPORT_ERROR_KIND_BUDGET_EXCEEDED, Message: "budget exceeded"},
-		{Index: 4, Kind: ledgerv1.ImportErrorKind_IMPORT_ERROR_KIND_VALIDATION, Field: "date", Message: "date must be in YYYY-MM-DD format"},
+		{Index: 4, Kind: ledgerv1.ImportErrorKind_IMPORT_ERROR_KIND_VALIDATION, Field: "date", Message: "date must be in YYYY-MM-DD or DD.MM.YYYY format"},
 		{Index: 5, Kind: ledgerv1.ImportErrorKind_IMPORT_ERROR_KIND_VALIDATION, Field: "amount", Message: "amount must be a number"},
 	}
 	require.Len(t, s.GetErrors(), len(want))

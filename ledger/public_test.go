@@ -219,7 +219,7 @@ func TestServiceCSV(t *testing.T) {
 	assert.Equal(t, 3, summary.Errors[0].Index)
 	assert.True(t, errors.Is(summary.Errors[0], ledger.ErrBudgetExceeded))
 	assert.Equal(t, 4, summary.Errors[1].Index)
-	assert.EqualError(t, summary.Errors[1].Err, "date must be in YYYY-MM-DD format")
+	assert.EqualError(t, summary.Errors[1].Err, "date must be in YYYY-MM-DD or DD.MM.YYYY format")
 
 	out, err := svc.ExportTransactionsCSV(ctx)
 	require.NoError(t, err)

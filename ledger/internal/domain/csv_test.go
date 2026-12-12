@@ -114,7 +114,7 @@ func TestParseTransactionsCSV(t *testing.T) {
 				"2025-09-10,еда,12,5\n" + // 4: лишнее поле
 				"2025-09-10,,1\n" + // 5
 				"2025-09-10,еда,0\n" + // 6
-				"2025-09-10,еда,1e13\n" + // 7
+				"2025-09-10,еда,10000000000000\n" + // 7
 				"2025-09-10,еда\n" + // 8: не хватает поля
 				",еда,1\n" + // 9
 				"2025-02-30,еда,1\n" + // 10
@@ -122,22 +122,22 @@ func TestParseTransactionsCSV(t *testing.T) {
 				"2025-09-10,еда,2\n", // 12
 			wantRows: []CSVRow{{Line: 12, Tx: tx(2, "еда", "", date(2025, 9, 10))}},
 			wantErrs: map[int]string{
-				2:  "date must be in YYYY-MM-DD format",
+				2:  "date must be in YYYY-MM-DD or DD.MM.YYYY format",
 				3:  "amount must be a number",
 				4:  "row must have 3 fields, got 4",
 				5:  "category must not be empty",
 				6:  "amount must be positive",
 				7:  "amount must be between 0.01 and 999999999999.99",
 				8:  "row must have 3 fields, got 2",
-				9:  "date must be in YYYY-MM-DD format",
-				10: "date must be in YYYY-MM-DD format",
+				9:  "date must be in YYYY-MM-DD or DD.MM.YYYY format",
+				10: "date must be in YYYY-MM-DD or DD.MM.YYYY format",
 				11: "amount must be a number",
 			},
 		},
 		{
 			name:     "date error wins over amount error",
 			in:       "date,category,amount\nbad,еда,abc\n",
-			wantErrs: map[int]string{2: "date must be in YYYY-MM-DD format"},
+			wantErrs: map[int]string{2: "date must be in YYYY-MM-DD or DD.MM.YYYY format"},
 		},
 		{
 			name: "header only",
@@ -322,6 +322,45 @@ func TestParseBankStatementFormats(t *testing.T) {
 			in:       "date,category,amount\n2025-09-01,еда,10\n2025-09-02,еда,0\n",
 			wantRows: []CSVRow{{Line: 2, Tx: tx(10, "еда", "", date(2025, 9, 1))}},
 			wantErrs: map[int]string{3: "amount must be positive"},
+		},
+		{
+			name: "garbage and foreign currency are not amounts",
+			in: "date,category,amount\n" +
+				"2025-09-01,а,10abc\n" + // 2
+				"2025-09-01,а,12 USD\n" + // 3
+				"2025-09-01,а,5-\n" + // 4
+				"2025-09-01,а,0x1p4\n" + // 5
+				"2025-09-01,а,1_000\n" + // 6
+				"2025-09-01,а,10.\n" + // 7
+				"2025-09-01,а,10 EUR\n" + // 8
+				"2025-09-01,а,7 Руб.\n" + // 9
+				"2025-09-01,а,8 р.\n" + // 10
+				"2025-09-01,а,9₽\n" + // 11
+				"2025-09-01,а,11 rub\n", // 12
+			wantRows: []CSVRow{
+				{Line: 9, Tx: tx(7, "а", "", date(2025, 9, 1))},
+				{Line: 10, Tx: tx(8, "а", "", date(2025, 9, 1))},
+				{Line: 11, Tx: tx(9, "а", "", date(2025, 9, 1))},
+				{Line: 12, Tx: tx(11, "а", "", date(2025, 9, 1))},
+			},
+			wantErrs: map[int]string{2: "amount must be a number", 3: "amount must be a number", 4: "amount must be a number",
+				5: "amount must be a number", 6: "amount must be a number", 7: "amount must be a number", 8: "amount must be a number"},
+		},
+		{
+			name:     "statement: expense row with empty category",
+			in:       "date;category;amount\n2025-09-01;;-10\n2025-09-02;еда;-5\n",
+			wantRows: []CSVRow{{Line: 3, Tx: tx(5, "еда", "", date(2025, 9, 2))}},
+			wantErrs: map[int]string{2: "category must not be empty"},
+		},
+		{
+			name:     "leading separator-only rows do not hide the delimiter",
+			in:       ",,\n;;\ndate;category;amount\n2025-09-01;еда;5\n",
+			wantRows: []CSVRow{{Line: 4, Tx: tx(5, "еда", "", date(2025, 9, 1))}},
+		},
+		{
+			name:     "bad DD.MM.YYYY date",
+			in:       "date;category;amount\n1.09.2025;еда;5\n",
+			wantErrs: map[int]string{2: "date must be in YYYY-MM-DD or DD.MM.YYYY format"},
 		},
 		{
 			name:     "bad amounts",

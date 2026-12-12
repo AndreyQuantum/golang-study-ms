@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -197,7 +198,7 @@ func decodeCSV(data []byte) string {
 // detectDelimiter выбирает разделитель по первой непустой строке: запятая, точка с запятой или табуляция,
 // кого больше вне кавычек; при равенстве (и если их нет) - запятая.
 func detectDelimiter(text string) rune {
-	text = strings.TrimLeft(text, "\r\n ")
+	text = headerLine(text)
 	counts := map[rune]int{}
 	inQuotes := false
 scan:
@@ -221,9 +222,25 @@ scan:
 	return best
 }
 
+// headerLine возвращает начало текста с первой строки, где есть что-то кроме разделителей и пробелов
+// (строки вида ",," в начале выгрузок Excel пропускаются, как пустые записи в разборе).
+// csvBlankChars - символы, из которых состоят пустые поля и строки-разделители (",,", ";;" после выгрузки Excel).
+const csvBlankChars = ",;\t \r\u00a0\ufeff"
+
+func headerLine(text string) string {
+	for rest := text; rest != ""; {
+		line, next, _ := strings.Cut(rest, "\n")
+		if strings.Trim(line, csvBlankChars) != "" {
+			return rest
+		}
+		rest = next
+	}
+	return ""
+}
+
 func isBlankRecord(rec []string) bool {
 	for _, f := range rec {
-		if strings.TrimSpace(f) != "" {
+		if strings.Trim(f, csvBlankChars) != "" {
 			return false
 		}
 	}
@@ -274,7 +291,7 @@ func parseCSVRecord(rec []string, width int, cols map[string]int) (parsedRow, er
 	}
 	d, ok := parseCSVDate(rec[cols["date"]])
 	if !ok {
-		return parsedRow{}, &ValidationError{Field: "date", Message: "date must be in YYYY-MM-DD format"}
+		return parsedRow{}, &ValidationError{Field: "date", Message: "date must be in YYYY-MM-DD or DD.MM.YYYY format"}
 	}
 	amount, ok := parseCSVAmount(rec[cols["amount"]])
 	if !ok {
@@ -284,8 +301,8 @@ func parseCSVRecord(rec []string, width int, cols map[string]int) (parsedRow, er
 	if i, ok := cols["description"]; ok {
 		tx.Description = rec[i]
 	}
-	if tx.Category == "" { // ошибку категории отдаём сразу, как раньше, до правила знака
-		return parsedRow{}, tx.Validate()
+	if tx.Category == "" { // ошибку категории отдаём сразу, до правила знака
+		return parsedRow{}, &ValidationError{Field: "category", Message: "category must not be empty"}
 	}
 	return parsedRow{tx: tx}, nil
 }
@@ -301,8 +318,27 @@ func parseCSVDate(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// csvCurrencySuffixes - допустимые обозначения валюты в конце суммы (регистр не важен, пробелов к этому моменту нет);
+// длинные суффиксы раньше коротких.
+var csvCurrencySuffixes = []string{"руб.", "руб", "р.", "₽", "rub", "rur"}
+
+// csvAmountRe - допустимый вид суммы после снятия пробелов и валюты: необязательный знак, цифры и разделители ",.".
+var csvAmountRe = regexp.MustCompile(`^[+-]?([0-9][0-9.,]*[0-9]|[0-9]|[.,][0-9]+)$`)
+
+// trimCurrency снимает с конца суммы одно известное обозначение валюты.
+func trimCurrency(s string) string {
+	low := strings.ToLower(s)
+	for _, suf := range csvCurrencySuffixes {
+		if strings.HasSuffix(low, suf) {
+			return s[:len(s)-len(suf)]
+		}
+	}
+	return s
+}
+
 // parseCSVAmount разбирает сумму: пробелы (в том числе неразрывные) убираются, "−" считается минусом, запятая или точка -
-// десятичный разделитель (если есть оба, десятичный - правый), валюта в конце отбрасывается.
+// десятичный разделитель (если есть оба, десятичный - правый), известная валюта в конце (руб, руб., р., ₽, RUB, RUR) отбрасывается, любой другой
+// текст - не число.
 func parseCSVAmount(s string) (float64, bool) {
 	s = strings.Map(func(r rune) rune {
 		switch {
@@ -313,8 +349,8 @@ func parseCSVAmount(s string) (float64, bool) {
 		}
 		return r
 	}, s)
-	s = strings.TrimRightFunc(s, func(r rune) bool { return !unicode.IsDigit(r) })
-	if s == "" {
+	s = trimCurrency(s)
+	if !csvAmountRe.MatchString(s) {
 		return 0, false
 	}
 	comma, dot := strings.LastIndexByte(s, ','), strings.LastIndexByte(s, '.')

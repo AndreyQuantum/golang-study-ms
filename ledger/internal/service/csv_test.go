@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
@@ -105,7 +106,7 @@ func TestImportTransactionsCSV(t *testing.T) {
 			workers:      1,
 			wantAccepted: 2,
 			wantErrs: []lineErr{
-				{3, "date must be in YYYY-MM-DD format"},
+				{3, "date must be in YYYY-MM-DD or DD.MM.YYYY format"},
 				{4, "budget exceeded"},
 				{6, "amount must be a number"},
 				{7, "amount must be positive"},
@@ -124,7 +125,7 @@ func TestImportTransactionsCSV(t *testing.T) {
 			csv:          "date,category,amount\nx,еда,1\n2026-10-01,,1\n",
 			workers:      2,
 			wantAccepted: 0,
-			wantErrs:     []lineErr{{2, "date must be in YYYY-MM-DD format"}, {3, "category must not be empty"}},
+			wantErrs:     []lineErr{{2, "date must be in YYYY-MM-DD or DD.MM.YYYY format"}, {3, "category must not be empty"}},
 		},
 		{
 			name:         "many workers keep line numbers of budget rejects",
@@ -175,7 +176,7 @@ func TestImportTransactionsCSVBudgetRejectsMapToLines(t *testing.T) {
 	assert.Equal(t, 5, summary.Accepted)
 	assert.Equal(t, 6, summary.Rejected)
 	require.Len(t, summary.Errors, 6)
-	assert.Equal(t, lineErr{2, "date must be in YYYY-MM-DD format"}, lineErrs(summary.Errors)[0])
+	assert.Equal(t, lineErr{2, "date must be in YYYY-MM-DD or DD.MM.YYYY format"}, lineErrs(summary.Errors)[0])
 	for _, e := range summary.Errors[1:] {
 		assert.ErrorIs(t, e, domain.ErrBudgetExceeded)
 		assert.GreaterOrEqual(t, e.Index, 3)
@@ -255,7 +256,7 @@ func TestImportTransactionsCSVCancelPartialSummary(t *testing.T) {
 	assert.ErrorIs(t, r.err, context.Canceled)
 	assert.Equal(t, 2, r.s.Accepted)
 	assert.Equal(t, 1, r.s.Rejected)
-	assert.Equal(t, []lineErr{{3, "date must be in YYYY-MM-DD format"}}, lineErrs(r.s.Errors))
+	assert.Equal(t, []lineErr{{3, "date must be in YYYY-MM-DD or DD.MM.YYYY format"}}, lineErrs(r.s.Errors))
 }
 
 func TestImportTransactionsCSVCanceledBeforeStart(t *testing.T) {
@@ -265,6 +266,29 @@ func TestImportTransactionsCSVCanceledBeforeStart(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, context.Canceled))
 	assert.Zero(t, summary.Accepted)
-	assert.Equal(t, []lineErr{{2, "date must be in YYYY-MM-DD format"}}, lineErrs(summary.Errors))
+	assert.Equal(t, []lineErr{{2, "date must be in YYYY-MM-DD or DD.MM.YYYY format"}}, lineErrs(summary.Errors))
 	assert.Equal(t, 1, summary.Rejected)
+}
+
+func TestImportTransactionsCSVWindows1251Statement(t *testing.T) {
+	ctx := context.Background()
+	svc := newService()
+	utf8Data := "Дата операции;Категория;Сумма;Описание\n" +
+		"01.09.2025;еда;-450,50;Магазин «Пятёрочка»\n" +
+		"02.09.2025;зарплата;50 000,00;Аванс\n" +
+		"03.09.2025;;-10;без категории\n"
+	data, err := charmap.Windows1251.NewEncoder().Bytes([]byte(utf8Data))
+	require.NoError(t, err)
+
+	summary, err := svc.ImportTransactionsCSV(ctx, data, 8)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Accepted)
+	assert.Equal(t, 2, summary.Rejected)
+	assert.Equal(t, []lineErr{{3, "income row skipped"}, {4, "category must not be empty"}}, lineErrs(summary.Errors))
+
+	stored, err := svc.ListTransactions(ctx)
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "Магазин «Пятёрочка»", stored[0].Description)
+	assert.InDelta(t, 450.50, stored[0].Amount, 1e-9)
 }
