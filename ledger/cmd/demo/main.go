@@ -23,7 +23,9 @@ import (
 func main() {
 	seed := flag.String("seed", "budgets.json", "path to a JSON file with budgets to load into the database (empty string disables loading)")
 	demo := flag.Bool("demo", false, "add sample transactions for the current month")
+	user := flag.Int64("user", defaultDemoUserID, "user id, on whose behalf the demo works (default is far from ids of registered users)")
 	flag.Parse()
+	demoUserID = *user
 
 	fmt.Println("Ledger service started")
 	demoCheckValid()
@@ -86,8 +88,12 @@ func demoCheckValid() {
 	fmt.Println()
 }
 
-// demoUserID - пользователь демо: сервис хранит данные по пользователям, а у демо входа нет.
-const demoUserID int64 = 1
+// defaultDemoUserID - пользователь демо по умолчанию: сервис хранит данные по пользователям, а у демо входа нет.
+// Id взят заведомо большим, чтобы демо не затрагивало первых зарегистрированных пользователей стенда (у них id 1, 2, ...).
+const defaultDemoUserID int64 = 1000000
+
+// demoUserID - id пользователя, от имени которого работает демо; меняется флагом -user.
+var demoUserID = defaultDemoUserID
 
 // seedBudgets читает JSON с бюджетами потоком (os.Open + bufio.Reader, ДЗ 3) и сохраняет их через ledger.LoadBudgets.
 func seedBudgets(ctx context.Context, svc ledger.Service, path string) error {

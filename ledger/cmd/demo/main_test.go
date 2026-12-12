@@ -68,4 +68,10 @@ func TestRunWithBadSeed(t *testing.T) {
 }
 
 // testUser - пользователь, от имени которого тесты вызывают сервис.
-const testUser int64 = 1
+const testUser = defaultDemoUserID
+
+// Демо по умолчанию не должно писать в данные первых зарегистрированных пользователей стенда.
+func TestDefaultDemoUserIsolated(t *testing.T) {
+	assert.Greater(t, defaultDemoUserID, int64(1000))
+	assert.Equal(t, defaultDemoUserID, demoUserID)
+}
