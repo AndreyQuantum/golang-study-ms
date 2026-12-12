@@ -72,7 +72,7 @@ func (s *service) ListBudgets(ctx context.Context, userID int64) ([]domain.Budge
 	return s.repos.Budgets.List(ctx, userID)
 }
 
-// AddTransaction проверяет правило "сумма по категории + новая сумма <= лимит" и сохраняет расход.
+// AddTransaction проверяет правило "сумма по категории за календарный месяц (UTC) даты транзакции + новая сумма <= лимит" и сохраняет расход.
 // Проверка и вставка идут в одной транзакции под блокировкой бюджета категории, поэтому параллельные
 // запросы не могут вместе превысить лимит. Запись расхода - последняя операция внутри транзакции.
 func (s *service) AddTransaction(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
@@ -95,7 +95,8 @@ func (s *service) AddTransaction(ctx context.Context, userID int64, t domain.Tra
 		case err != nil:
 			return fmt.Errorf("lock budget: %w", err)
 		default:
-			spent, err := r.Expenses.SumByCategory(ctx, userID, t.Category)
+			monthStart, monthEnd := monthBounds(t.Date)
+			spent, err := r.Expenses.SumByCategoryBetween(ctx, userID, t.Category, monthStart, monthEnd)
 			if err != nil {
 				return fmt.Errorf("check budget: %w", err)
 			}
@@ -119,6 +120,21 @@ func (s *service) ListTransactions(ctx context.Context, userID int64) ([]domain.
 		return nil, err
 	}
 	return s.repos.Expenses.List(ctx, userID)
+}
+
+// monthBounds возвращает первый и последний день календарного месяца (UTC), в который попадает d.
+func monthBounds(d time.Time) (first, last time.Time) {
+	d = d.UTC()
+	first = time.Date(d.Year(), d.Month(), 1, 0, 0, 0, 0, time.UTC)
+	last = first.AddDate(0, 1, -1)
+	return first, last
+}
+
+// monthsInInterval возвращает число календарных месяцев (UTC), которые задевает интервал [from, to] (включительно).
+// Отчёт за один месяц - 1, за квартал - 3, за 31.10..01.11 - 2.
+func monthsInInterval(from, to time.Time) int {
+	from, to = from.UTC(), to.UTC()
+	return (to.Year()-from.Year())*12 + int(to.Month()) - int(from.Month()) + 1
 }
 
 // validateInterval проверяет границы отчёта; её вызывают и сервис, и кеш-декоратор до обращения к Redis.

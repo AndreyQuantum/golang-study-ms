@@ -51,7 +51,7 @@ func WithMaxWorkers(n int) Option {
 // GetReportSummary считает отчёт по категориям за интервал: сначала список категорий с расходами и список бюджетов,
 // затем по одной горутине на категорию с расходами (сумма за период), результаты сводятся после sync.WaitGroup.
 // Категории отчёта - объединение категорий с расходами и категорий с бюджетом, по имени по возрастанию (порядок байт,
-// одинаковый для memory и pg). У категории с бюджетом заполнены Budget и PercentOfBudget (Total/Budget*100, 2 знака),
+// одинаковый для memory и pg). Лимит бюджета - на календарный месяц, поэтому Budget в отчёте = лимит x число месяцев интервала (за один месяц - ровно лимит). У категории с бюджетом заполнены Budget и PercentOfBudget (Total/Budget*100, 2 знака),
 // у категории с бюджетом без расходов Total и процент равны 0. Total отчёта - сумма расходов за период.
 //
 // Каждая горутина пишет только в свой слот sums, общего map нет. Первая ошибка отменяет остальных,
@@ -133,12 +133,13 @@ func (s *service) GetReportSummary(parent context.Context, userID int64, from, t
 		return abort(firstErr)
 	}
 
-	return buildReport(fromStr, toStr, cats, sums, budgets), nil
+	return buildReport(fromStr, toStr, cats, sums, budgets, monthsInInterval(from, to)), nil
 }
 
 // buildReport сводит суммы категорий с расходами (cats[i] -> sums[i]) и бюджеты в отчёт: объединение категорий
-// по имени по возрастанию; у категорий с бюджетом - лимит и процент от него.
-func buildReport(from, to string, cats []string, sums []domain.Money, budgets []domain.Budget) domain.ReportSummary {
+// по имени по возрастанию; у категорий с бюджетом - лимит за интервал (месячный лимит x months, число календарных
+// месяцев, которые задевает интервал) и процент трат от него.
+func buildReport(from, to string, cats []string, sums []domain.Money, budgets []domain.Budget, months int) domain.ReportSummary {
 	spent := make(map[string]domain.Money, len(cats)+len(budgets))
 	var total domain.Money
 	for i, c := range cats {
@@ -147,7 +148,7 @@ func buildReport(from, to string, cats []string, sums []domain.Money, budgets []
 	}
 	limits := make(map[string]domain.Money, len(budgets))
 	for _, b := range budgets {
-		limits[b.Category] = domain.MoneyFromFloat(b.Limit)
+		limits[b.Category] = domain.MoneyFromFloat(b.Limit) * domain.Money(months)
 		if _, ok := spent[b.Category]; !ok {
 			spent[b.Category] = 0
 		}

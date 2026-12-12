@@ -132,7 +132,7 @@ func TestAddTransactionIsAtomic(t *testing.T) {
 	defer sp.mu.Unlock()
 	want := []call{
 		{"Budgets.GetByCategoryForUpdate", true},
-		{"Expenses.SumByCategory", true},
+		{"Expenses.SumByCategoryBetween", true},
 		{"Expenses.Add", true},
 	}
 	assert.Equal(t, want, sp.calls, "блокировка, затем сумма, затем вставка, всё внутри транзакции")

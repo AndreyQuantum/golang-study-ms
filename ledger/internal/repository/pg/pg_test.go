@@ -224,3 +224,5 @@ func TestReportQueriesCancelMidQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestMonthlyBudget(t *testing.T) { repotest.RunMonthlyBudgetSuite(t, newRepos) }
