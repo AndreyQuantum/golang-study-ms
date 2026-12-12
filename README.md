@@ -523,6 +523,12 @@ Google-таблица с Apps Script - клиент API (UI проекта): в�
 выгрузить транзакции (`GET /api/transactions/export.csv`). Пошаговая демонстрация сценария «внёс траты в таблицу - нажал «Построить отчёт» - получил лист с отчётом
 и анализом трат» с ожидаемыми числами - [docs/demo.md](docs/demo.md).
 
+## Живая демонстрация для проверки
+
+- Публичный адрес API на VPS: https://go-cashapp.zelentsov.dev (`/ping`, `/ready`, Swagger UI `/swagger/`).
+- Пример настроенной Google-таблицы (доступ по ссылке): ссылка добавляется после развертывания и создания таблицы, до этого таблицу собирают по [sheets/README.md](sheets/README.md).
+- Скриншоты и видео сценария «внёс транзакции - Построить отчёт - лист с отчётом»: добавляются в `docs/img/` и в [docs/demo.md](docs/demo.md) после прогона на VPS.
+
 ## Демо
 
 [docs/demo.md](docs/demo.md): стенд, регистрация и вход, 401 без токена, загрузка 22 трат за сентябрь (из таблицы или CSV) и 6 бюджетов,
@@ -559,5 +565,5 @@ Google-таблица с Apps Script - клиент API (UI проекта): в�
 | 9  | конкурентный отчёт по категориям (горутины, `sync.WaitGroup`, `ctx`), heartbeat на `time.Ticker`, middleware таймаута (504), `REQUEST_TIMEOUT` |
 | 10 | worker-pool пакетного импорта: каналы jobs/results, `sync.WaitGroup`, отдельный коллектор, счётчики на `atomic`, отмена по `ctx`, `POST /api/transactions/bulk` с частичной сводкой и 504 |
 | 11 | Docker: multi-stage Dockerfile, docker-compose, healthcheck, `depends_on` с `service_healthy`, `.dockerignore`, скрипт проверки стенда |
-| 12 | gRPC: [proto/ledger/v1/ledger.proto](proto/ledger/v1/ledger.proto) и [proto/auth/v1/auth.proto](proto/auth/v1/auth.proto) в корне, сервер ledger и клиент в gateway, маппинг кодов gRPC в HTTP, `GET /ready` и graceful shutdown, [Makefile](#makefile) (build, test, migrate-up/down, compose-up/down, logs, proto), env в [README](#переменные-окружения), [gateway/README_DEPLOY.md](gateway/README_DEPLOY.md) |
+| 12 | gRPC (вместо `Empty` из задания `ListTransactions` и `ListBudgets` принимают сообщения с `user_id`: так данные изолированы по пользователям): [proto/ledger/v1/ledger.proto](proto/ledger/v1/ledger.proto) и [proto/auth/v1/auth.proto](proto/auth/v1/auth.proto) в корне, сервер ledger и клиент в gateway, маппинг кодов gRPC в HTTP, `GET /ready` и graceful shutdown, [Makefile](#makefile) (build, test, migrate-up/down, compose-up/down, logs, proto), env в [README](#переменные-окружения), [gateway/README_DEPLOY.md](gateway/README_DEPLOY.md) |
 | итоговый проект | сервис auth (gRPC, JWT, bcrypt) и JWT-middleware в gateway; ledger - отдельный gRPC-сервер, gateway - его клиент (`ledgerclient`, частичная сводка импорта, 503); изоляция данных пользователей; помесячный бюджет и отчёт с процентом от бюджета; импорт (в том числе банковских выписок) и экспорт CSV; Swagger UI без CDN; Google Sheets; стенд compose из пяти сервисов с миграциями при старте; `.env.example`; демо-сценарий |
