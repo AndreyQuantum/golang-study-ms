@@ -4,7 +4,7 @@ package swaggerui
 
 import "embed"
 
-// Files - файлы swagger-ui-dist, нужные странице: стили, основной бандл, standalone-preset и значок.
+// Files - файлы swagger-ui-dist, нужные странице: стили, основной бандл с файлом лицензий сторонних библиотек и значок.
 //
-//go:embed swagger-ui.css swagger-ui-bundle.js swagger-ui-standalone-preset.js favicon-32x32.png LICENSE NOTICE
+//go:embed swagger-ui.css swagger-ui-bundle.js swagger-ui-bundle.js.LICENSE.txt favicon-32x32.png LICENSE NOTICE
 var Files embed.FS

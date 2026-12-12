@@ -29,19 +29,21 @@ func TestSwaggerRoutes(t *testing.T) {
 		assert.NotContains(t, body, "http://")
 		assert.NotContains(t, body, "https://", "страница не должна ссылаться на внешние ресурсы (CDN)")
 		assert.Contains(t, body, `url: "./openapi.yaml"`)
+		assert.NotContains(t, body, "standalone-preset", "неиспользуемый preset не подключается")
 	})
 
 	t.Run("static", func(t *testing.T) {
 		for name, wantType := range map[string]string{
 			"swagger-ui.css":                  "text/css",
 			"swagger-ui-bundle.js":            "text/javascript",
-			"swagger-ui-standalone-preset.js": "text/javascript",
+			"swagger-ui-bundle.js.LICENSE.txt": "text/plain",
 			"favicon-32x32.png":               "image/png",
 		} {
 			rec := do(t, &fakeService{}, http.MethodGet, "/swagger/"+name, "")
 			require.Equal(t, http.StatusOK, rec.Code, name)
 			assert.Contains(t, rec.Header().Get("Content-Type"), wantType, name)
 			assert.NotEmpty(t, rec.Body.Bytes(), name)
+			assert.Equal(t, "public, max-age=3600", rec.Header().Get("Cache-Control"), name)
 		}
 	})
 

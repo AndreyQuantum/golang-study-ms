@@ -20,7 +20,7 @@ MIGRATE_URL := $(or $(DATABASE_URL),postgres://$(PG_USER):$(PG_PASS)@127.0.0.1:$
 help:
 	@echo "build         - собрать бинари ledger, auth, gateway в bin/"
 	@echo "test          - go test ./... во всех модулях (ledger, auth, gateway, hw1)"
-	@echo "cover         - покрытие: cover.out в каждом модуле и итоговый процент"
+	@echo "cover         - покрытие: cover.out в каждом модуле, процент по модулям и итог по всем"
 	@echo "migrate-up    - применить миграции ledger и auth (goose, БД из .env на 127.0.0.1)"
 	@echo "migrate-down  - откатить по одной миграции ledger и auth"
 	@echo "compose-up    - docker compose up -d --build"
@@ -28,7 +28,7 @@ help:
 	@echo "logs          - поток логов gateway, ledger и db"
 	@echo "proto         - сгенерировать код из proto (scripts/gen-proto.sh)"
 	@echo "smoke         - сквозная проверка стенда (scripts/compose-smoke.sh)"
-	@echo "env           - создать .env из .env.example со случайным JWT_SECRET"
+	@echo "env           - создать .env из .env.example со случайными JWT_SECRET и POSTGRES_PASSWORD"
 
 build:
 	mkdir -p bin
@@ -43,6 +43,9 @@ cover:
 	set -e; for m in $(MODULES); do \
 		(cd $$m && go test -coverprofile=cover.out ./... && echo "== $$m" && go tool cover -func=cover.out | tail -n 1); \
 	done
+	@# итог по всем модулям: профили склеиваются в cover.out корня, процент - доля покрытых операторов (поле 2 - число операторов, поле 3 - счетчик)
+	@echo "mode: set" > cover.out; for m in $(MODULES); do tail -n +2 $$m/cover.out >> cover.out; done
+	@awk 'NR>1 {t+=$$2; if ($$3>0) c+=$$2} END {printf "== итого по всем модулям: %.1f%% операторов\n", (t ? 100*c/t : 0)}' cover.out
 
 migrate-up:
 	cd ledger && go run $(GOOSE) -dir migrations postgres "$(MIGRATE_URL)" up
@@ -69,6 +72,6 @@ smoke:
 
 env:
 	@if [ -f .env ]; then echo ".env уже есть, не трогаю"; else \
-		secret=$$(openssl rand -hex 32) && \
-		sed "s/^JWT_SECRET=.*/JWT_SECRET=$$secret/" .env.example > .env && \
-		echo ".env создан со случайным JWT_SECRET"; fi
+		secret=$$(openssl rand -hex 32) && pgpass=$$(openssl rand -hex 24) && \
+		sed -e "s/^JWT_SECRET=.*/JWT_SECRET=$$secret/" -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$$pgpass/" .env.example > .env && \
+		echo ".env создан со случайными JWT_SECRET и POSTGRES_PASSWORD"; fi

@@ -15,6 +15,8 @@ P=finalsmoke
 # переменные окружения приоритетнее файла .env, поэтому рабочий .env (если есть) на проверку не влияет
 export DB_PORT=15432 REDIS_PORT=16379 GATEWAY_PORT=18080 LEDGER_PORT=15051 AUTH_PORT=15052
 export REQUEST_TIMEOUT=5s JWT_TTL=1h
+# учетные данные БД и пароль Redis тоже фиксированы: иначе их подтянул бы рабочий .env, а psql ниже ходит как postgres/cashapp
+export POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres POSTGRES_DB=cashapp REDIS_PASSWORD=
 JWT_SECRET=$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export JWT_SECRET
 DC="docker compose -p $P"

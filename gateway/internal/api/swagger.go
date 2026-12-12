@@ -27,7 +27,6 @@ const swaggerUIPage = `<!DOCTYPE html>
 <body>
   <div id="swagger-ui"></div>
   <script src="./swagger-ui-bundle.js"></script>
-  <script src="./swagger-ui-standalone-preset.js"></script>
   <script>
     window.onload = function () {
       window.ui = SwaggerUIBundle({
@@ -63,6 +62,8 @@ func swaggerFile(w http.ResponseWriter, r *http.Request) {
 	}
 	// тип определяет http.FileServer по расширению, а не JSON-тип от middleware JSONContentType
 	w.Header().Del("Content-Type")
+	// у embed.FS нулевой ModTime, поэтому Last-Modified и ETag нет; файлы меняются только вместе с бинарём
+	w.Header().Set("Cache-Control", "public, max-age=3600")
 	swaggerStatic.ServeHTTP(w, r)
 }
 

@@ -25,8 +25,8 @@ docker compose version
 ```sh
 git clone https://github.com/AndreyQuantum/golang-study-ms.git
 cd golang-study-ms
-git checkout final-project
-make env            # создает .env из .env.example со случайным JWT_SECRET
+# ветка проекта после слияния может быть удалена: берите ветку по умолчанию или нужный тег
+make env            # создает .env из .env.example со случайными JWT_SECRET и POSTGRES_PASSWORD
 ```
 
 Без `make` то же вручную:
@@ -34,9 +34,10 @@ make env            # создает .env из .env.example со случайн�
 ```sh
 cp .env.example .env
 sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env
+sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env
 ```
 
-В `.env` на сервере стоит заменить пароли: `POSTGRES_PASSWORD` и, при желании, `REDIS_PASSWORD` (пустой - без пароля). Пароль Postgres действует
+`make env` и команды выше задают случайные `JWT_SECRET` и `POSTGRES_PASSWORD`. При желании задайте `REDIS_PASSWORD` (пустой - без пароля). Пароли подставляются в URL подключения без экранирования, поэтому только латинские буквы и цифры (например, `openssl rand -hex 24`). Пароль Postgres действует
 только при первом создании тома `pgdata`; если стенд уже запускался, смена пароля потребует `docker compose down -v` (данные будут удалены).
 
 Если перед gateway стоит reverse proxy (nginx, haproxy, Caddy) на этой же VM, задайте `GATEWAY_BIND=127.0.0.1`, чтобы порт 8080 не торчал наружу.
@@ -50,6 +51,9 @@ sudo ufw allow 8080/tcp
 sudo ufw enable
 sudo ufw status
 ```
+
+Порты, которые публикует Docker, обходят правила ufw (Docker добавляет свои правила iptables), поэтому ufw здесь лишь подстраховка:
+реально доступ ограничивают привязки `GATEWAY_BIND` и `127.0.0.1` в compose.
 
 Порты 5432, 6379, 50051 и 50052 открывать не нужно, и они наружу и не публикуются. Если VM у облачного провайдера, порт 8080/tcp откройте
 ещё и в группе безопасности (security group) провайдера.
