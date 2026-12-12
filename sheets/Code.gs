@@ -121,6 +121,7 @@ const ERROR_TEXTS = {
   'invalid email or password': 'неверный email или пароль',
   'internal error': 'внутренняя ошибка сервера',
   'internal server error': 'внутренняя ошибка сервера',
+  'ledger message too large': 'ответ ledger слишком большой для одного сообщения gRPC',
   'request timeout': 'API не успело ответить (таймаут)',
   'not found': 'метод не найден',
   'method not allowed': 'метод не поддерживается',

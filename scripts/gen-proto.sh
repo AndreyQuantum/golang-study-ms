@@ -38,6 +38,8 @@ if [ "${1:-}" = "--inner" ]; then
 	GOBIN=/usr/local/bin go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
 	GOBIN=/usr/local/bin go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"
 	generate
+	# контейнер работает от root: возвращаем сгенерированные файлы владельцу репозитория (важно на Linux-хосте)
+	chown -R --reference=/src/proto ledger/api auth/api 2>/dev/null || true
 	exit 0
 fi
 
