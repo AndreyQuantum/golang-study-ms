@@ -8,6 +8,7 @@ import (
 
 type Transaction struct {
 	ID          int
+	UserID      int64 // владелец; сервис выставляет его из userID вызова, хранилище - из своего параметра
 	Amount      float64
 	Category    string
 	Description string

@@ -36,9 +36,9 @@ func parseWorkers(r *http.Request) (int, error) {
 	return n, nil
 }
 
-// itemErrorMessage - текст отказа по элементу. Тексты те же, что у POST /api/transactions;
-// неожиданные ошибки наружу не отдаются, их подробности попадают только в лог.
-func itemErrorMessage(index int, err error) string {
+// itemErrorMessage - текст отказа по элементу (bulk) или строке (CSV). Тексты те же, что у POST /api/transactions;
+// неожиданные ошибки наружу не отдаются, их подробности попадают только в лог с префиксом what ("bulk import: item").
+func itemErrorMessage(what string, index int, err error) string {
 	var ve *ledger.ValidationError
 	switch {
 	case errors.Is(err, ledger.ErrBudgetExceeded):
@@ -46,7 +46,7 @@ func itemErrorMessage(index int, err error) string {
 	case errors.As(err, &ve):
 		return ve.Message
 	default:
-		log.Printf("bulk import: item %d: %v", index, err)
+		log.Printf("%s %d: %v", what, index, err)
 		return "internal error"
 	}
 }
@@ -61,7 +61,7 @@ func buildBulkResponse(convErrs []ImportItemError, s ledger.ImportSummary, origI
 		if idx >= 0 && idx < len(origIdx) {
 			idx = origIdx[idx]
 		}
-		errs = append(errs, ImportItemError{Index: idx, Error: itemErrorMessage(idx, e.Err)})
+		errs = append(errs, ImportItemError{Index: idx, Error: itemErrorMessage("bulk import: item", idx, e.Err)})
 	}
 	slices.SortFunc(errs, func(a, b ImportItemError) int { return cmp.Compare(a.Index, b.Index) })
 	return BulkImportResponse{Accepted: s.Accepted, Rejected: len(convErrs) + s.Rejected, Errors: errs}
@@ -69,6 +69,10 @@ func buildBulkResponse(convErrs []ImportItemError, s ledger.ImportSummary, origI
 
 // bulkImport - POST /api/transactions/bulk: массив транзакций, ?workers= (по умолчанию 4, 1..32).
 func (h *Handler) bulkImport(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	workers, err := parseWorkers(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -107,7 +111,7 @@ func (h *Handler) bulkImport(w http.ResponseWriter, r *http.Request) {
 		origIdx = append(origIdx, i)
 	}
 
-	summary, err := h.svc.ImportTransactions(r.Context(), valid, workers)
+	summary, err := h.svc.ImportTransactions(r.Context(), userID, valid, workers)
 	if err != nil {
 		if isInterrupted(r, err) {
 			// таймаут или отмена: код тот же, что у остальных endpoint, но тело несёт частичную сводку

@@ -254,3 +254,22 @@ func TestReportSummaryAPI(t *testing.T) {
 		requireErrorBody(t, do(t, svc, http.MethodPost, "/api/reports/summary?from=2026-10-01&to=2026-10-10", ""), http.StatusMethodNotAllowed)
 	})
 }
+
+func TestReportSummaryAPIWithBudgets(t *testing.T) {
+	svc := newService(t)
+	for _, body := range []string{`{"category":"еда","limit":500}`, `{"category":"кино","limit":100}`} {
+		requireJSON(t, do(t, svc, http.MethodPost, "/api/budgets", body), http.StatusCreated)
+	}
+	for _, body := range []string{
+		`{"amount":450,"category":"еда","date":"2025-09-10"}`,
+		`{"amount":10,"category":"такси","date":"2025-09-11"}`,
+	} {
+		requireJSON(t, do(t, svc, http.MethodPost, "/api/transactions", body), http.StatusCreated)
+	}
+	rec := do(t, svc, http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", "")
+	requireJSON(t, rec, http.StatusOK)
+	assert.JSONEq(t, `{"from":"2025-09-01","to":"2025-09-30","total":460,"categories":[
+		{"category":"еда","total":450,"budget":500,"percent_of_budget":90},
+		{"category":"кино","total":0,"budget":100,"percent_of_budget":0},
+		{"category":"такси","total":10}]}`, rec.Body.String())
+}
