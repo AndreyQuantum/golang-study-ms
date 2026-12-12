@@ -220,3 +220,32 @@ func TestCachedInvalidationErrorIsOnlyLogged(t *testing.T) {
 	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 	assert.Equal(t, 3, strings.Count(buf.String(), "cache invalidate report:summary:1:*: redis down"))
 }
+
+// hangingCache блокирует сброс до отмены ctx (имитация зависшего Redis).
+type hangingCache struct{ Cache }
+
+func (hangingCache) Delete(ctx context.Context, _ ...string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (hangingCache) DeleteByPrefix(ctx context.Context, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestCachedInvalidationDoesNotBlockWrite: зависший сброс кеша не превращает успешную запись в ошибку
+// и не задерживает ответ дольше invalidateTimeout.
+func TestCachedInvalidationDoesNotBlockWrite(t *testing.T) {
+	svc := NewCached(newSpy().service(), hangingCache{})
+	ctx := context.Background()
+
+	start := time.Now()
+	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)})
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), invalidateTimeout+500*time.Millisecond)
+
+	start = time.Now()
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+	assert.Less(t, time.Since(start), 2*invalidateTimeout+500*time.Millisecond)
+}

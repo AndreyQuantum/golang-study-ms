@@ -89,15 +89,27 @@ func TestNewConnects(t *testing.T) {
 	assert.NoError(t, closeFn(), "повторный вызов closeFn безопасен")
 }
 
+// TestNewRedisDown: ledger стартует без Redis (предупреждение в логе), запись и отчёт работают из базы.
 func TestNewRedisDown(t *testing.T) {
 	_, _ = integrationEnv(t)
 	t.Setenv("REDIS_ADDR", "127.0.0.1:1")
+	buf := captureLog(t)
 
 	svc, closeFn, err := New(context.Background())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "connect to Redis")
-	assert.Nil(t, svc)
-	assert.Nil(t, closeFn)
+	require.NoError(t, err)
+	require.NotNil(t, svc)
+	t.Cleanup(func() { _ = closeFn() })
+	assert.Contains(t, buf.String(), "WARNING: Redis unavailable")
+	assert.NotContains(t, buf.String(), "connected to Redis")
+
+	ctx := context.Background()
+	start := time.Now()
+	_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 12.5, Category: "food", Date: testDate})
+	require.NoError(t, err, "запись не должна зависеть от Redis")
+	report, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
+	require.NoError(t, err, "отчёт считается из базы")
+	assert.Equal(t, 12.5, report.Total)
+	assert.Less(t, time.Since(start), 2*time.Second, "недоступный Redis не должен тормозить запросы")
 }
 
 func TestNewBadRedisDB(t *testing.T) {

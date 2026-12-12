@@ -14,8 +14,9 @@ const (
 	budgetsCachePrefix = "budgets:"
 	// reportKeyPrefix - общий префикс ключей отчёта; по нему кеш отчётов сбрасывается после записей.
 	reportKeyPrefix = "report:summary:"
-	// invalidateTimeout ограничивает сброс кеша, который идёт и после отмены ctx запроса.
-	invalidateTimeout = 2 * time.Second
+	// invalidateTimeout ограничивает сброс кеша, который идёт и после отмены ctx запроса. Запись уже в базе, поэтому
+	// зависший Redis не должен задерживать ответ дольше этого времени.
+	invalidateTimeout = 500 * time.Millisecond
 )
 
 // Cache - хранилище JSON с TTL (в проде Redis). Если оно недоступно, сервис работает без него.
@@ -60,9 +61,7 @@ func (s *cached) SetBudget(ctx context.Context, userID int64, b domain.Budget) e
 	if err := s.Service.SetBudget(ctx, userID, b); err != nil {
 		return err
 	}
-	if err := s.cache.Delete(ctx, budgetsKey(userID)); err != nil {
-		log.Printf("cache invalidate %s: %v", budgetsKey(userID), err)
-	}
+	s.invalidateBudgets(ctx, userID)
 	s.invalidateReports(ctx, userID) // у отчёта меняются бюджет и процент
 	return nil
 }
@@ -98,6 +97,15 @@ func (s *cached) ImportTransactionsCSV(ctx context.Context, userID int64, data [
 // ExportTransactionsCSV кеш не использует.
 func (s *cached) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error) {
 	return s.Service.ExportTransactionsCSV(ctx, userID)
+}
+
+// invalidateBudgets удаляет кешированный список бюджетов; ограничен invalidateTimeout, ошибка только логируется.
+func (s *cached) invalidateBudgets(ctx context.Context, userID int64) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), invalidateTimeout)
+	defer cancel()
+	if err := s.cache.Delete(ctx, budgetsKey(userID)); err != nil {
+		log.Printf("cache invalidate %s: %v", budgetsKey(userID), err)
+	}
 }
 
 // invalidateReports удаляет все кешированные отчёты. Данные уже записаны, поэтому сброс идёт и после отмены ctx
