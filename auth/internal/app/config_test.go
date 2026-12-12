@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -93,4 +94,26 @@ func TestConfigStringHidesSecrets(t *testing.T) {
 	assert.NotContains(t, s, goodSecret)
 	assert.NotContains(t, s, "dbpass")
 	assert.True(t, strings.Contains(s, ":50052") && strings.Contains(s, "1h0m0s"), s)
+}
+
+func TestSecretWarning(t *testing.T) {
+	t.Run("placeholder", func(t *testing.T) {
+		w := Config{JWTSecret: []byte(JWTSecretPlaceholder)}.SecretWarning()
+		assert.Contains(t, w, "WARNING")
+		assert.Contains(t, w, "JWT_SECRET")
+	})
+	t.Run("custom", func(t *testing.T) {
+		assert.Empty(t, Config{JWTSecret: []byte("0123456789abcdef0123456789abcdef")}.SecretWarning())
+	})
+	// плейсхолдер в коде совпадает с .env.example, а конфигурация с ним допустима
+	t.Run("matches .env.example and is accepted", func(t *testing.T) {
+		data, err := os.ReadFile("../../../.env.example")
+		require.NoError(t, err)
+		assert.Contains(t, string(data), "JWT_SECRET="+JWTSecretPlaceholder)
+
+		t.Setenv("JWT_SECRET", JWTSecretPlaceholder)
+		cfg, err := ConfigFromEnv()
+		require.NoError(t, err)
+		assert.NotEmpty(t, cfg.SecretWarning())
+	})
 }
