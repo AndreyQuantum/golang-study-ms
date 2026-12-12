@@ -287,6 +287,27 @@ func TestLedgerUnavailableMapsToServiceUnavailable(t *testing.T) {
 	}
 }
 
+// Ответ ledger больше лимита gRPC (ResourceExhausted) - 500 с понятным текстом, а не generic.
+func TestLedgerMessageTooLargeMapsToInternalWithText(t *testing.T) {
+	errs := map[string]error{
+		"client error": fmt.Errorf("%w: %w", ledgerclient.ErrMessageTooLarge, status.Error(codes.ResourceExhausted, "grpc: received message larger than max")),
+		"wrapped":      fmt.Errorf("call: %w", ledgerclient.ErrMessageTooLarge),
+	}
+	endpoints := append(append([]endpoint{}, allEndpoints...),
+		endpoint{"csv export", http.MethodGet, "/api/transactions/export.csv", ""},
+	)
+	for _, ep := range endpoints {
+		for name, cause := range errs {
+			t.Run(ep.name+"/"+name, func(t *testing.T) {
+				captureLog(t)
+				rec := do(t, &fakeService{err: cause}, ep.method, ep.path, ep.body)
+				requireJSON(t, rec, http.StatusInternalServerError)
+				assert.JSONEq(t, `{"error":"ledger response too large"}`, rec.Body.String())
+			})
+		}
+	}
+}
+
 // userSpyService запоминает, с каким userID вызван каждый метод ("Метод:userID").
 type userSpyService struct {
 	fakeService

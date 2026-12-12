@@ -59,6 +59,12 @@ func TestFromStatus(t *testing.T) {
 				assert.Equal(t, codes.Unavailable, status.Code(err), "исходный статус сохраняется")
 				assert.Contains(t, err.Error(), "connection refused")
 			}},
+		{"resource exhausted", context.Background(), status.Error(codes.ResourceExhausted, "grpc: received message larger than max"),
+			func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, ErrMessageTooLarge)
+				assert.NotErrorIs(t, err, ErrUnavailable)
+				assert.Equal(t, codes.ResourceExhausted, status.Code(err), "исходный статус сохраняется")
+			}},
 		{"internal", context.Background(), status.Error(codes.Internal, "internal error"),
 			func(t *testing.T, err error) {
 				assert.Equal(t, codes.Internal, status.Code(err))

@@ -8,6 +8,7 @@
 //   - DEADLINE_EXCEEDED, CANCELED (и любой сбой при уже закончившемся ctx) - ошибка, оборачивающая context.DeadlineExceeded
 //     или context.Canceled;
 //   - UNAVAILABLE         - ошибка, оборачивающая ErrUnavailable (и исходный статус: status.Code(err) == codes.Unavailable);
+//   - RESOURCE_EXHAUSTED  - ошибка, оборачивающая ErrMessageTooLarge (сообщение больше лимита gRPC на любой из сторон);
 //   - прочее              - ошибка с исходным статусом gRPC (INTERNAL - "internal error").
 //
 // Импорт (ImportTransactions, ImportTransactionsCSV) при таймауте возвращает частичную сводку, как сервис в процессе:
@@ -34,6 +35,10 @@ import (
 
 // ErrUnavailable - сервис ledger недоступен (gRPC UNAVAILABLE: не запущен, не принимает соединения, перезапускается).
 var ErrUnavailable = errors.New("ledger service unavailable")
+
+// ErrMessageTooLarge - сообщение gRPC превысило лимит размера (RESOURCE_EXHAUSTED): ответ ledger не поместился в
+// MaxCallRecvMsgSize клиента или запрос - в лимит приёма сервера.
+var ErrMessageTooLarge = errors.New("ledger message too large")
 
 const (
 	// softTimeoutShare - какая доля оставшегося времени отдаётся импорту на сервере (остальное - запас на ответ).
@@ -209,6 +214,8 @@ func fromStatus(ctx context.Context, err error) error {
 		return fmt.Errorf("ledger: %w", context.DeadlineExceeded)
 	case codes.Canceled:
 		return fmt.Errorf("ledger: %w", context.Canceled)
+	case codes.ResourceExhausted:
+		return fmt.Errorf("%w: %w", ErrMessageTooLarge, err)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("ledger: %v: %w", st.Message(), ctxErr)
