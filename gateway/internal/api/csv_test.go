@@ -121,7 +121,7 @@ func TestImportCSVRealService(t *testing.T) {
 				"2025-09-04,еда,abc\n", // 6
 			want: `{"accepted":1,"rejected":3,"errors":[
 				{"line":3,"error":"amount must be positive"},
-				{"line":5,"error":"date must be in YYYY-MM-DD format"},
+				{"line":5,"error":"date must be in YYYY-MM-DD or DD.MM.YYYY format"},
 				{"line":6,"error":"amount must be a number"}]}`,
 			wantRows: 1,
 		},

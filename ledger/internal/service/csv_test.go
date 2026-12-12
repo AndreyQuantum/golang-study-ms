@@ -280,13 +280,13 @@ func TestImportTransactionsCSVWindows1251Statement(t *testing.T) {
 	data, err := charmap.Windows1251.NewEncoder().Bytes([]byte(utf8Data))
 	require.NoError(t, err)
 
-	summary, err := svc.ImportTransactionsCSV(ctx, data, 8)
+	summary, err := svc.ImportTransactionsCSV(ctx, testUser, data, 8)
 	require.NoError(t, err)
 	assert.Equal(t, 1, summary.Accepted)
 	assert.Equal(t, 2, summary.Rejected)
 	assert.Equal(t, []lineErr{{3, "income row skipped"}, {4, "category must not be empty"}}, lineErrs(summary.Errors))
 
-	stored, err := svc.ListTransactions(ctx)
+	stored, err := svc.ListTransactions(ctx, testUser)
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	assert.Equal(t, "Магазин «Пятёрочка»", stored[0].Description)
