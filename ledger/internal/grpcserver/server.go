@@ -67,6 +67,9 @@ func (s *Server) ListBudgets(ctx context.Context, req *ledgerv1.ListBudgetsReque
 }
 
 func (s *Server) AddTransaction(ctx context.Context, req *ledgerv1.AddTransactionRequest) (*ledgerv1.AddTransactionResponse, error) {
+	if err := domain.ValidateUserID(req.GetUserId()); err != nil {
+		return nil, s.toStatus(ctx, "AddTransaction", err)
+	}
 	tx, err := grpcconv.TransactionFromProto(req.GetTransaction())
 	if err != nil {
 		return nil, s.toStatus(ctx, "AddTransaction", err)
@@ -87,6 +90,9 @@ func (s *Server) ListTransactions(ctx context.Context, req *ledgerv1.ListTransac
 }
 
 func (s *Server) GetReportSummary(ctx context.Context, req *ledgerv1.GetReportSummaryRequest) (*ledgerv1.GetReportSummaryResponse, error) {
+	if err := domain.ValidateUserID(req.GetUserId()); err != nil {
+		return nil, s.toStatus(ctx, "GetReportSummary", err)
+	}
 	from, err := grpcconv.DateFromString("from", req.GetFrom())
 	if err != nil {
 		return nil, s.toStatus(ctx, "GetReportSummary", err)
@@ -105,6 +111,9 @@ func (s *Server) GetReportSummary(ctx context.Context, req *ledgerv1.GetReportSu
 // ImportTransactions: элементы с неверной датой отклоняются здесь же (отказ по элементу, индекс исходный),
 // остальные уходят в пул сервиса. Мягкий дедлайн и частичная сводка - см. описание пакета.
 func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
+	if err := domain.ValidateUserID(req.GetUserId()); err != nil {
+		return nil, s.toStatus(ctx, "ImportTransactions", err)
+	}
 	if n := len(req.GetTransactions()); n > domain.MaxImportItems {
 		return nil, s.toStatus(ctx, "ImportTransactions", &domain.ValidationError{Field: "transactions",
 			Message: fmt.Sprintf("too many transactions: at most %d per request", domain.MaxImportItems)})

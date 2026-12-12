@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
 
 // TestUserIDRequired: все методы отвечают INVALID_ARGUMENT с полем user_id, если user_id не положителен.
@@ -104,4 +105,25 @@ func TestGRPCIsolatesUsers(t *testing.T) {
 	rep2, err := client.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{UserId: 2, From: "2026-10-01", To: "2026-10-31"})
 	require.NoError(t, err)
 	assert.InDelta(t, 500.0, rep2.GetTotal(), 1e-9)
+}
+
+// TestUserIDCheckedFirst: при user_id=0 поле user_id сообщается раньше прочих ошибок запроса (неверная дата, лимит пакета).
+func TestUserIDCheckedFirst(t *testing.T) {
+	client, _ := startServer(t, newMemoryService())
+	ctx := context.Background()
+	field := func(err error) string {
+		st, _ := status.FromError(err)
+		for _, d := range st.Details() {
+			if br, ok := d.(*errdetails.BadRequest); ok {
+				return br.GetFieldViolations()[0].GetField()
+			}
+		}
+		return ""
+	}
+	_, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{Transaction: &ledgerv1.Transaction{Amount: 1, Category: "x", Date: "bad"}})
+	assert.Equal(t, "user_id", field(err))
+	_, err = client.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{From: "bad", To: "bad"})
+	assert.Equal(t, "user_id", field(err))
+	_, err = client.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{Transactions: make([]*ledgerv1.Transaction, domain.MaxImportItems+1)})
+	assert.Equal(t, "user_id", field(err))
 }

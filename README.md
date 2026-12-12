@@ -260,7 +260,7 @@ grpcurl -plaintext -d '{"user_id":1,"transaction":{"amount":450,"category":"ед
 # {"transaction": {"id": "1", "amount": 450, "category": "еда", "description": "ланч", "date": "2025-09-10"}}
 grpcurl -plaintext -d '{"user_id":1,"transaction":{"amount":100,"category":"еда","date":"2025-09-11"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
 # ERROR: Code: FailedPrecondition  Message: budget exceeded
-grpcurl -plaintext -d '{"from":"2025-09-01","to":"2025-09-30"}' localhost:50051 ledger.v1.LedgerService/GetReportSummary
+grpcurl -plaintext -d '{"user_id":1,"from":"2025-09-01","to":"2025-09-30"}' localhost:50051 ledger.v1.LedgerService/GetReportSummary
 # {"from": "2025-09-01", "to": "2025-09-30", "total": 450, "categories": [{"category": "еда", "total": 450, "budget": 500, "percentOfBudget": 90}]}
 
 grpcurl -plaintext -d '{"email":"demo@example.com","password":"secret123"}' localhost:50052 auth.v1.AuthService/Login
