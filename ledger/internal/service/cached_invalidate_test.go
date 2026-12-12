@@ -249,3 +249,42 @@ func TestCachedInvalidationDoesNotBlockWrite(t *testing.T) {
 	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 	assert.Less(t, time.Since(start), 2*invalidateTimeout+500*time.Millisecond)
 }
+
+// hangingGetCache зависает на чтении и записи до отмены ctx и считает обращения.
+type hangingGetCache struct {
+	Cache
+	gets, sets int
+}
+
+func (c *hangingGetCache) GetJSON(ctx context.Context, _ string, _ any) (bool, error) {
+	c.gets++
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+func (c *hangingGetCache) SetJSON(ctx context.Context, _ string, _ any, _ time.Duration) error {
+	c.sets++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestCachedReportFastWhenCacheHangs: зависший Redis задерживает отчёт не дольше cacheOpTimeout, запись в него не пробуется.
+func TestCachedReportFastWhenCacheHangs(t *testing.T) {
+	captureLog(t)
+	hc := &hangingGetCache{}
+	svc := NewCached(newSpy().service(), hc)
+	ctx := context.Background()
+
+	start := time.Now()
+	_, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), cacheOpTimeout+500*time.Millisecond)
+	assert.Equal(t, 1, hc.gets)
+	assert.Zero(t, hc.sets, "после неудачного чтения запись в кеш не пробуется")
+
+	start = time.Now()
+	_, err = svc.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), cacheOpTimeout+500*time.Millisecond)
+	assert.Zero(t, hc.sets)
+}

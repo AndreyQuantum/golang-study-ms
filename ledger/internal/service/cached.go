@@ -17,6 +17,8 @@ const (
 	// invalidateTimeout ограничивает сброс кеша, который идёт и после отмены ctx запроса. Запись уже в базе, поэтому
 	// зависший Redis не должен задерживать ответ дольше этого времени.
 	invalidateTimeout = 500 * time.Millisecond
+	// cacheOpTimeout ограничивает чтение и запись кеша в запросе: недоступный Redis не должен съедать таймаут запроса.
+	cacheOpTimeout = 300 * time.Millisecond
 )
 
 // Cache - хранилище JSON с TTL (в проде Redis). Если оно недоступно, сервис работает без него.
@@ -126,7 +128,8 @@ func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget
 	}
 	key := budgetsKey(userID)
 	var hit []domain.Budget
-	if s.lookup(ctx, key, &hit) {
+	ok, healthy := s.lookup(ctx, key, &hit)
+	if ok {
 		for i := range hit {
 			hit[i].UserID = userID // в JSON кеша владельца нет: он уже в ключе
 		}
@@ -136,7 +139,9 @@ func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget
 	if err != nil {
 		return nil, err
 	}
-	s.store(ctx, key, budgets)
+	if healthy {
+		s.store(ctx, key, budgets)
+	}
 	return budgets, nil
 }
 
@@ -149,8 +154,11 @@ func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to ti
 	}
 	key := reportKey(userID, from, to)
 	var hit domain.ReportSummary
-	if s.lookup(ctx, key, &hit) {
+	if ok, healthy := s.lookup(ctx, key, &hit); ok {
 		return hit, nil
+	} else if !healthy {
+		// кеш не ответил: считаем из базы и не тратим время на запись в него
+		return s.Service.GetReportSummary(ctx, userID, from, to)
 	}
 	report, err := s.Service.GetReportSummary(ctx, userID, from, to)
 	if err != nil {
@@ -160,22 +168,28 @@ func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to ti
 	return report, nil
 }
 
-func (s *cached) lookup(ctx context.Context, key string, dst any) bool {
+// lookup читает ключ из кеша не дольше cacheOpTimeout. ok - попадание; healthy=false, если кеш не ответил (ошибка
+// или таймаут): тогда запись результата в него не пробуют, чтобы недоступный Redis не задерживал ответ дважды.
+func (s *cached) lookup(ctx context.Context, key string, dst any) (ok, healthy bool) {
+	ctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
+	defer cancel()
 	ok, err := s.cache.GetJSON(ctx, key, dst)
 	switch {
 	case err != nil:
 		log.Printf("cache error for %s, falling back to database: %v", key, err)
-		return false
+		return false, false
 	case ok:
 		log.Printf("cache hit %s", key)
-		return true
+		return true, true
 	default:
 		log.Printf("cache miss %s", key)
-		return false
+		return false, true
 	}
 }
 
 func (s *cached) store(ctx context.Context, key string, v any) {
+	ctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
+	defer cancel()
 	if err := s.cache.SetJSON(ctx, key, v, s.ttl); err != nil {
 		log.Printf("cache set %s: %v", key, err)
 	}
