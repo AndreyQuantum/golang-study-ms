@@ -54,6 +54,38 @@ paths:
               example:
                 message: pong
 
+  /ready:
+    get:
+      tags: [service]
+      summary: Готовность к работе
+      description: |
+        Readiness-проверка: gateway опрашивает ledger и auth через grpc.health.v1 (до 1 секунды на каждый).
+        В отличие от `/ping` (процесс жив) отвечает 503, если зависимость недоступна.
+      operationId: ready
+      security: []
+      responses:
+        '200':
+          description: Ledger и auth готовы
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+              example:
+                status: ready
+        '503':
+          description: Ledger или auth не готовы
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                ledger:
+                  value:
+                    error: ledger not ready
+                auth:
+                  value:
+                    error: auth not ready
+
   /swagger/:
     get:
       tags: [service]
@@ -712,7 +744,8 @@ components:
           example:
             error: budget exceeded
     InternalError:
-      description: Внутренняя ошибка
+      description: |
+        Внутренняя ошибка. Если ответ ledger не поместился в лимит сообщения gRPC (64 MiB), текст ошибки - `ledger message too large`.
       content:
         application/json:
           schema:
@@ -762,6 +795,14 @@ components:
         message:
           type: string
           example: pong
+
+    Ready:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ready
 
     Credentials:
       type: object

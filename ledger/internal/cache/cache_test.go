@@ -21,8 +21,8 @@ type payload struct {
 func newTestCache(t *testing.T) (*Cache, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	c, err := New(context.Background(), Config{Addr: mr.Addr()})
-	require.NoError(t, err)
+	c := New(Config{Addr: mr.Addr()})
+	require.NoError(t, c.Ping(context.Background()))
 	t.Cleanup(func() { _ = c.Close() })
 	return c, mr
 }
@@ -56,9 +56,39 @@ func TestConfigFromEnv(t *testing.T) {
 	})
 }
 
-func TestNewUnreachable(t *testing.T) {
-	_, err := New(context.Background(), Config{Addr: "127.0.0.1:1"})
+func TestPingUnreachable(t *testing.T) {
+	c := New(Config{Addr: "127.0.0.1:1"})
+	t.Cleanup(func() { _ = c.Close() })
+	assert.Error(t, c.Ping(context.Background()))
+}
+
+func TestRedisOptions(t *testing.T) {
+	o := redisOptions(Config{Addr: "r:6379", Password: "pw", DB: 2})
+	assert.Equal(t, "r:6379", o.Addr)
+	assert.Equal(t, "pw", o.Password)
+	assert.Equal(t, 2, o.DB)
+	for name, d := range map[string]time.Duration{"dial": o.DialTimeout, "read": o.ReadTimeout, "write": o.WriteTimeout, "pool": o.PoolTimeout} {
+		assert.Positive(t, d, name)
+		assert.LessOrEqual(t, d, 300*time.Millisecond, name)
+	}
+	assert.Equal(t, -1, o.MaxRetries, "повторы отключены")
+	assert.True(t, o.ContextTimeoutEnabled)
+}
+
+// TestUnreachableFailsFast: операции с недоступным Redis возвращают ошибку быстро, а не висят.
+func TestUnreachableFailsFast(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := New(Config{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Ping(context.Background()))
+	mr.Close()
+
+	start := time.Now()
+	var got payload
+	_, err := c.GetJSON(context.Background(), "k", &got)
 	assert.Error(t, err)
+	assert.Error(t, c.DeleteByPrefix(context.Background(), "p:"))
+	assert.Less(t, time.Since(start), 2*time.Second)
 }
 
 func TestSetGetJSON(t *testing.T) {

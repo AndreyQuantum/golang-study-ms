@@ -172,8 +172,8 @@ curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30
 ```sh
 curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
 docker compose logs ledger | grep cache
-# ... cache miss report:summary:2025-09-01:2025-09-30
-# ... cache hit report:summary:2025-09-01:2025-09-30
+# ... cache miss report:summary:1:2025-09-01:2025-09-30
+# ... cache hit report:summary:1:2025-09-01:2025-09-30
 ```
 
 Первый запрос считается в PostgreSQL (`cache miss`), повторный отдаётся из Redis (`cache hit`). Построение отчёта в таблице - такой же запрос,

@@ -44,32 +44,6 @@ func integrationEnv(t *testing.T) (*sql.DB, *miniredis.Miniredis) {
 	return pool, mr
 }
 
-func TestNewInMemory(t *testing.T) {
-	svc := NewInMemory()
-	ctx := context.Background()
-
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
-	_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 60, Category: "food", Date: testDate})
-	require.NoError(t, err)
-	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "food", Date: testDate})
-	assert.ErrorIs(t, err, domain.ErrBudgetExceeded)
-
-	budgets, err := svc.ListBudgets(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{Category: "food", Limit: 100}}, budgets)
-	txs, err := svc.ListTransactions(ctx)
-	require.NoError(t, err)
-	assert.Len(t, txs, 1)
-}
-
-func TestNewInMemoryIsolated(t *testing.T) {
-	a, b := NewInMemory(), NewInMemory()
-	require.NoError(t, a.SetBudget(context.Background(), domain.Budget{Category: "x", Limit: 1}))
-	got, err := b.ListBudgets(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, got)
-}
-
 func TestNewBadDatabase(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:y@127.0.0.1:1/z?sslmode=disable")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -106,8 +80,8 @@ func TestNewConnects(t *testing.T) {
 	assert.Contains(t, buf.String(), "connected to Redis")
 	assert.NotContains(t, buf.String(), "postgres:postgres@", "пароль не должен попадать в лог")
 
-	require.NoError(t, svc.SetBudget(context.Background(), domain.Budget{Category: "food", Limit: 10}))
-	got, err := svc.ListBudgets(context.Background())
+	require.NoError(t, svc.SetBudget(context.Background(), testUser, domain.Budget{Category: "food", Limit: 10}))
+	got, err := svc.ListBudgets(context.Background(), testUser)
 	require.NoError(t, err)
 	assert.Len(t, got, 1)
 
@@ -115,15 +89,27 @@ func TestNewConnects(t *testing.T) {
 	assert.NoError(t, closeFn(), "повторный вызов closeFn безопасен")
 }
 
+// TestNewRedisDown: ledger стартует без Redis (предупреждение в логе), запись и отчёт работают из базы.
 func TestNewRedisDown(t *testing.T) {
 	_, _ = integrationEnv(t)
 	t.Setenv("REDIS_ADDR", "127.0.0.1:1")
+	buf := captureLog(t)
 
 	svc, closeFn, err := New(context.Background())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "connect to Redis")
-	assert.Nil(t, svc)
-	assert.Nil(t, closeFn)
+	require.NoError(t, err)
+	require.NotNil(t, svc)
+	t.Cleanup(func() { _ = closeFn() })
+	assert.Contains(t, buf.String(), "WARNING: Redis unavailable")
+	assert.NotContains(t, buf.String(), "connected to Redis")
+
+	ctx := context.Background()
+	start := time.Now()
+	_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 12.5, Category: "food", Date: testDate})
+	require.NoError(t, err, "запись не должна зависеть от Redis")
+	report, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
+	require.NoError(t, err, "отчёт считается из базы")
+	assert.Equal(t, 12.5, report.Total)
+	assert.Less(t, time.Since(start), 2*time.Second, "недоступный Redis не должен тормозить запросы")
 }
 
 func TestNewBadRedisDB(t *testing.T) {
@@ -175,42 +161,42 @@ func TestLimitOverPg(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("float noise", func(t *testing.T) {
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "noise", Limit: 0.30}))
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "noise", Limit: 0.30}))
 		for _, amount := range []float64{0.10, 0.20} {
-			_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: amount, Category: "noise", Date: testDate})
+			_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: amount, Category: "noise", Date: testDate})
 			require.NoError(t, err)
 		}
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 0.01, Category: "noise", Date: testDate})
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 0.01, Category: "noise", Date: testDate})
 		assert.ErrorIs(t, err, domain.ErrBudgetExceeded)
 	})
 
 	t.Run("within and exceeding", func(t *testing.T) {
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 60, Category: "food", Date: testDate})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 60, Category: "food", Date: testDate})
 		require.NoError(t, err)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "food", Date: testDate})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 50, Category: "food", Date: testDate})
 		require.ErrorIs(t, err, domain.ErrBudgetExceeded)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 40, Category: "food", Date: testDate})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 40, Category: "food", Date: testDate})
 		require.NoError(t, err, "ровно в лимит")
 
-		list, err := svc.ListTransactions(ctx)
+		list, err := svc.ListTransactions(ctx, testUser)
 		require.NoError(t, err)
 		assert.Len(t, list, 4, "две строки noise и две food, отклонённая не вставлена")
 	})
 
 	t.Run("without budget", func(t *testing.T) {
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1e6, Category: "health", Date: testDate})
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1e6, Category: "health", Date: testDate})
 		assert.NoError(t, err)
 	})
 
 	t.Run("raised limit", func(t *testing.T) {
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "raise", Limit: 100}))
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 100, Category: "raise", Date: testDate})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "raise", Limit: 100}))
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 100, Category: "raise", Date: testDate})
 		require.NoError(t, err)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "raise", Date: testDate})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 50, Category: "raise", Date: testDate})
 		require.ErrorIs(t, err, domain.ErrBudgetExceeded)
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "raise", Limit: 200}))
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "raise", Date: testDate})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "raise", Limit: 200}))
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 50, Category: "raise", Date: testDate})
 		assert.NoError(t, err)
 	})
 }
@@ -222,7 +208,7 @@ func TestConcurrentAddRespectsLimit(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = closeFn() })
 	ctx := context.Background()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 
 	const workers = 10
 	var wg sync.WaitGroup
@@ -231,7 +217,7 @@ func TestConcurrentAddRespectsLimit(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 30, Category: "food", Date: testDate})
+			_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 30, Category: "food", Date: testDate})
 			errs <- err
 		}()
 	}
@@ -261,18 +247,18 @@ func TestReportSurvivesRedisFailure(t *testing.T) {
 	t.Cleanup(func() { _ = closeFn() })
 	ctx := context.Background()
 
-	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 12.5, Category: "food", Date: testDate})
+	_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 12.5, Category: "food", Date: testDate})
 	require.NoError(t, err)
 
-	first, err := svc.GetReportSummary(ctx, testDate, testDate)
+	first, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
 	require.NoError(t, err)
-	_, err = svc.GetReportSummary(ctx, testDate, testDate)
+	_, err = svc.GetReportSummary(ctx, testUser, testDate, testDate)
 	require.NoError(t, err)
 	assert.Contains(t, buf.String(), "cache hit")
 
 	mr.Close()
 
-	got, err := svc.GetReportSummary(ctx, testDate, testDate)
+	got, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
 	require.NoError(t, err, "отчёт должен отдаваться из БД при недоступном Redis")
 	assert.Equal(t, first, got)
 	assert.Contains(t, buf.String(), "falling back to database")
@@ -285,13 +271,13 @@ func TestImportRespectsLimitOverPg(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = closeFn() })
 	ctx := context.Background()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 
 	txs := make([]domain.Transaction, 20)
 	for i := range txs {
 		txs[i] = domain.Transaction{Amount: 10, Category: "food", Date: testDate}
 	}
-	summary, err := svc.ImportTransactions(ctx, txs, 8)
+	summary, err := svc.ImportTransactions(ctx, testUser, txs, 8)
 	require.NoError(t, err)
 	assert.Equal(t, 10, summary.Accepted)
 	assert.Equal(t, 10, summary.Rejected)
@@ -314,7 +300,7 @@ func TestImportCanceledContextOverPg(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	txs := []domain.Transaction{{Amount: 10, Category: "food", Date: testDate}}
-	summary, err := svc.ImportTransactions(ctx, txs, 4)
+	summary, err := svc.ImportTransactions(ctx, testUser, txs, 4)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, summary.Accepted+summary.Rejected)
@@ -332,17 +318,17 @@ func TestReportWithBudgetsOverPg(t *testing.T) {
 	t.Cleanup(func() { _ = closeFn() })
 	ctx := context.Background()
 
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 500}))
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "кино", Limit: 100}))
-	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 450, Category: "еда", Date: testDate})
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "еда", Limit: 500}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "кино", Limit: 100}))
+	_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 450, Category: "еда", Date: testDate})
 	require.NoError(t, err)
-	_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 10, Category: "такси", Date: testDate})
+	_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "такси", Date: testDate})
 	require.NoError(t, err)
 	// перерасход в обход сервиса: отчёт показывает процент больше 100
-	_, err = pool.ExecContext(ctx, `INSERT INTO expenses (amount, category, date) VALUES (300, 'кино', $1)`, testDate)
+	_, err = pool.ExecContext(ctx, `INSERT INTO expenses (user_id, amount, category, date) VALUES (1, 300, 'кино', $1)`, testDate)
 	require.NoError(t, err)
 
-	got, err := svc.GetReportSummary(ctx, testDate, testDate)
+	got, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
 	require.NoError(t, err)
 	raw, err := json.Marshal(got)
 	require.NoError(t, err)
@@ -353,7 +339,7 @@ func TestReportWithBudgetsOverPg(t *testing.T) {
 
 	// бюджет без расходов за период: total 0 и процент 0
 	other := testDate.AddDate(0, 0, 1)
-	got, err = svc.GetReportSummary(ctx, other, other)
+	got, err = svc.GetReportSummary(ctx, testUser, other, other)
 	require.NoError(t, err)
 	raw, err = json.Marshal(got)
 	require.NoError(t, err)
@@ -369,32 +355,32 @@ func TestReportCacheInvalidatedOverPg(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = closeFn() })
 	ctx := context.Background()
-	key := "report:summary:2026-10-01:2026-10-01"
+	key := "report:summary:1:2026-10-01:2026-10-01"
 
 	writes := []struct {
 		name string
 		op   func() error
 	}{
 		{"add transaction", func() error {
-			_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1, Category: "food", Date: testDate})
+			_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: testDate})
 			return err
 		}},
 		{"bulk import", func() error {
-			_, err := svc.ImportTransactions(ctx, []domain.Transaction{{Amount: 1, Category: "food", Date: testDate}}, 2)
+			_, err := svc.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: 1, Category: "food", Date: testDate}}, 2)
 			return err
 		}},
 		{"csv import", func() error {
-			_, err := svc.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2026-10-01,food,1\n"), 2)
+			_, err := svc.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2026-10-01,food,1\n"), 2)
 			return err
 		}},
 		{"set budget", func() error {
-			return svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100})
+			return svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100})
 		}},
 	}
 	want := 0.0
 	for _, w := range writes {
 		t.Run(w.name, func(t *testing.T) {
-			_, err := svc.GetReportSummary(ctx, testDate, testDate)
+			_, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
 			require.NoError(t, err)
 			require.True(t, mr.Exists(key), "отчёт закеширован")
 			require.NoError(t, mr.Set("budgets:keep", "1"))
@@ -406,10 +392,13 @@ func TestReportCacheInvalidatedOverPg(t *testing.T) {
 			if w.name != "set budget" {
 				want++
 			}
-			got, err := svc.GetReportSummary(ctx, testDate, testDate)
+			got, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
 			require.NoError(t, err)
 			assert.Equal(t, want, got.Total)
 		})
 	}
 	assert.Equal(t, len(writes)+1, strings.Count(buf.String(), "cache miss "+key))
 }
+
+// testUser - пользователь, от имени которого тесты вызывают сервис.
+const testUser int64 = 1

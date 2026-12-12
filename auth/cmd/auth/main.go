@@ -54,6 +54,9 @@ func run(ctx context.Context, args []string, ready func(net.Addr)) error {
 		return fmt.Errorf("config: %w", err)
 	}
 	log.Printf("auth config: %s", cfg)
+	if w := cfg.SecretWarning(); w != "" {
+		log.Print(w)
+	}
 
 	pool, err := app.OpenDB(ctx, cfg.DatabaseURL)
 	if err != nil {

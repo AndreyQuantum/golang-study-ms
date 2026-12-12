@@ -1,11 +1,12 @@
 // Команда demo - демо-программа из ранних ДЗ: показывает CheckValid, загружает бюджеты из JSON (-seed), добавляет
 // примеры транзакций (-demo) и печатает бюджеты, транзакции и отчёт (дважды: cache miss, затем cache hit).
-// Работает с PostgreSQL и Redis напрямую через ledger.New, без gRPC; сам сервис ledger - команда cmd/ledger.
+// Работает с PostgreSQL и Redis напрямую через ledgerapp.New, без gRPC; сам сервис ledger - команда cmd/ledger.
 //
-//	go run ./cmd/demo -seed budgets.json -demo
+//	go run ./cmd/demo -demo   (по умолчанию загружает budgets.json из текущей папки; -seed "" отключает)
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -16,11 +17,11 @@ import (
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
 )
 
 func main() {
-	seed := flag.String("seed", "", "path to a JSON file with budgets to load into the database, e.g. budgets.json")
+	seed := flag.String("seed", "budgets.json", "path to a JSON file with budgets to load into the database (empty string disables loading)")
 	demo := flag.Bool("demo", false, "add sample transactions for the current month")
 	flag.Parse()
 
@@ -30,7 +31,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	svc, closeFn, err := ledger.New(ctx)
+	svc, closeFn, err := ledgerapp.New(ctx)
 	if err != nil {
 		log.Fatalf("init ledger: %v\ncheck that PostgreSQL and Redis are running, DATABASE_URL / DB_* / REDIS_* are correct and migrations are applied (goose up)", err)
 	}
@@ -85,6 +86,10 @@ func demoCheckValid() {
 	fmt.Println()
 }
 
+// demoUserID - пользователь демо: сервис хранит данные по пользователям, а у демо входа нет.
+const demoUserID int64 = 1
+
+// seedBudgets читает JSON с бюджетами потоком (os.Open + bufio.Reader, ДЗ 3) и сохраняет их через ledger.LoadBudgets.
 func seedBudgets(ctx context.Context, svc ledger.Service, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -92,16 +97,14 @@ func seedBudgets(ctx context.Context, svc ledger.Service, path string) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	budgets, err := domain.ParseBudgets(f)
+	if err := ledger.LoadBudgets(ctx, svc, demoUserID, bufio.NewReader(f)); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	budgets, err := svc.ListBudgets(ctx, demoUserID)
 	if err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
+		return fmt.Errorf("list budgets: %w", err)
 	}
-	for _, b := range budgets {
-		if err := svc.SetBudget(ctx, b); err != nil {
-			return fmt.Errorf("set budget %q: %w", b.Category, err)
-		}
-	}
-	fmt.Printf("Загружено бюджетов из %s: %d\n", path, len(budgets))
+	fmt.Printf("Загружено бюджетов из %s, в базе всего: %d\n", path, len(budgets))
 	return nil
 }
 
@@ -126,7 +129,7 @@ func runDemo(ctx context.Context, svc ledger.Service) {
 }
 
 func addTransaction(ctx context.Context, svc ledger.Service, tx ledger.Transaction) {
-	_, err := svc.AddTransaction(ctx, tx)
+	_, err := svc.AddTransaction(ctx, demoUserID, tx)
 	var ve *ledger.ValidationError
 	switch {
 	case err == nil:
@@ -141,7 +144,7 @@ func addTransaction(ctx context.Context, svc ledger.Service, tx ledger.Transacti
 }
 
 func printBudgets(ctx context.Context, svc ledger.Service) {
-	budgets, err := svc.ListBudgets(ctx)
+	budgets, err := svc.ListBudgets(ctx, demoUserID)
 	if err != nil {
 		log.Printf("list budgets: %v", err)
 		return
@@ -153,7 +156,7 @@ func printBudgets(ctx context.Context, svc ledger.Service) {
 }
 
 func printTransactions(ctx context.Context, svc ledger.Service) {
-	txs, err := svc.ListTransactions(ctx)
+	txs, err := svc.ListTransactions(ctx, demoUserID)
 	if err != nil {
 		log.Printf("list transactions: %v", err)
 		return
@@ -173,7 +176,7 @@ func printReport(ctx context.Context, svc ledger.Service) {
 	fmt.Printf("\nОтчет за %s - %s (запрашиваем дважды, смотрите cache miss / cache hit в логе):\n",
 		from.Format("2006-01-02"), to.Format("2006-01-02"))
 	for range 2 {
-		report, err := svc.GetReportSummary(ctx, from, to)
+		report, err := svc.GetReportSummary(ctx, demoUserID, from, to)
 		if err != nil {
 			log.Printf("report summary: %v", err)
 			return

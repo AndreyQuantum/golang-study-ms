@@ -60,6 +60,20 @@ func ConfigFromEnv() (Config, error) {
 	return cfg, nil
 }
 
+// JWTSecretPlaceholder - значение JWT_SECRET из .env.example. Стенд с ним запускается (cp .env.example .env),
+// но токены может подделать любой, кто видел репозиторий.
+const JWTSecretPlaceholder = "change-me-to-a-random-string-of-32-plus-bytes"
+
+// SecretWarning - предупреждение для лога, если секрет JWT совпадает с плейсхолдером из .env.example; иначе "".
+// Это не отказ: у проверяющего `cp .env.example .env && docker compose up` должен работать.
+func (c Config) SecretWarning() string {
+	if string(c.JWTSecret) != JWTSecretPlaceholder {
+		return ""
+	}
+	return "WARNING: JWT_SECRET is the placeholder from .env.example - anyone can forge tokens. " +
+		"Set a random value in .env (openssl rand -hex 32), the same for auth and gateway."
+}
+
 // String - конфигурация для лога: пароль в DSN замаскирован, секрет JWT не выводится.
 func (c Config) String() string {
 	return fmt.Sprintf("grpc_addr=%s database=%s jwt_ttl=%s jwt_secret=<%d bytes>",

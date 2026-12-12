@@ -91,7 +91,7 @@ func TestOpenAPIPathsMatchRouter(t *testing.T) {
 // Публичность в спецификации совпадает с фактической: security: [] только у публичных, у остальных есть 401.
 func TestOpenAPISecurityMatchesRouter(t *testing.T) {
 	public := map[string]bool{
-		"GET /ping": true, "GET /swagger/": true, "GET /swagger/openapi.yaml": true,
+		"GET /ping": true, "GET /ready": true, "GET /swagger/": true, "GET /swagger/openapi.yaml": true,
 		"POST /api/auth/register": true, "POST /api/auth/login": true,
 	}
 	s := loadSpec(t)

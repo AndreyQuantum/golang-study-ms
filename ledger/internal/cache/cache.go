@@ -38,15 +38,47 @@ type Cache struct {
 	client *redis.Client
 }
 
-func New(ctx context.Context, cfg Config) (*Cache, error) {
-	client := redis.NewClient(&redis.Options{Addr: cfg.Addr, Password: cfg.Password, DB: cfg.DB})
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := client.Ping(pingCtx).Err(); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("ping redis %s: %w", cfg.Addr, err)
+// Таймауты клиента Redis. Кеш - вспомогательный: недоступный Redis не должен заметно задерживать запрос, поэтому
+// каждая операция (подключение, чтение, запись, ожидание соединения из пула) ограничена долями секунды.
+const (
+	dialTimeout  = 250 * time.Millisecond
+	readTimeout  = 250 * time.Millisecond
+	writeTimeout = 250 * time.Millisecond
+	poolTimeout  = 250 * time.Millisecond
+	// pingTimeout - предел проверки Redis при старте сервиса.
+	pingTimeout = 2 * time.Second
+)
+
+// redisOptions - настройки клиента: короткие таймауты, без повторов (в go-redis MaxRetries -1 отключает их,
+// а 0 означает значение по умолчанию - 3 повтора), таймаут из контекста вызова учитывается.
+func redisOptions(cfg Config) *redis.Options {
+	return &redis.Options{
+		Addr:                  cfg.Addr,
+		Password:              cfg.Password,
+		DB:                    cfg.DB,
+		DialTimeout:           dialTimeout,
+		ReadTimeout:           readTimeout,
+		WriteTimeout:          writeTimeout,
+		PoolTimeout:           poolTimeout,
+		MaxRetries:            -1,
+		ContextTimeoutEnabled: true,
 	}
-	return &Cache{client: client}, nil
+}
+
+// New создаёт клиент Redis. Соединение ленивое: недоступный Redis не мешает создать Cache, клиент подключится сам,
+// когда сервер появится. Доступность при старте проверяет Ping.
+func New(cfg Config) *Cache {
+	return &Cache{client: redis.NewClient(redisOptions(cfg))}
+}
+
+// Ping проверяет соединение с Redis (не дольше pingTimeout).
+func (c *Cache) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
+	if err := c.client.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("ping redis %s: %w", c.client.Options().Addr, err)
+	}
+	return nil
 }
 
 func (c *Cache) GetJSON(ctx context.Context, key string, dst any) (bool, error) {

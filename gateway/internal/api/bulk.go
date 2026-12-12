@@ -69,6 +69,10 @@ func buildBulkResponse(convErrs []ImportItemError, s ledger.ImportSummary, origI
 
 // bulkImport - POST /api/transactions/bulk: массив транзакций, ?workers= (по умолчанию 4, 1..32).
 func (h *Handler) bulkImport(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	workers, err := parseWorkers(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -107,7 +111,7 @@ func (h *Handler) bulkImport(w http.ResponseWriter, r *http.Request) {
 		origIdx = append(origIdx, i)
 	}
 
-	summary, err := h.svc.ImportTransactions(r.Context(), valid, workers)
+	summary, err := h.svc.ImportTransactions(r.Context(), userID, valid, workers)
 	if err != nil {
 		if isInterrupted(r, err) {
 			// таймаут или отмена: код тот же, что у остальных endpoint, но тело несёт частичную сводку

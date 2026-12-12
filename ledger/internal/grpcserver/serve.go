@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1"
@@ -21,8 +22,27 @@ type GRPCServer struct {
 	health *health.Server
 }
 
+// Лимиты сообщений gRPC. По умолчанию сервер принимает до 4 MiB, что мало для выгрузки CSV и больших отчётов;
+// запросы приходят от gateway с телом до 1 MiB, поэтому приёму хватает 16 MiB, а ответу разрешено до 64 MiB
+// (клиент gateway читает ответы тоже до 64 MiB).
+const (
+	MaxRecvMsgSize = 16 << 20
+	MaxSendMsgSize = 64 << 20
+)
+
+// serverOptions - настройки grpc.Server: лимиты сообщений и политика keepalive. Клиент gateway шлёт keepalive-пинги
+// раз в 10 секунд даже без активных вызовов, поэтому серверу нужна политика, которая их разрешает (по умолчанию
+// слишком частые пинги закрывают соединение с too_many_pings).
+func serverOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(MaxRecvMsgSize),
+		grpc.MaxSendMsgSize(MaxSendMsgSize),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
+	}
+}
+
 func NewGRPCServer(svc service.Service) *GRPCServer {
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(serverOptions()...)
 	ledgerv1.RegisterLedgerServiceServer(srv, New(svc))
 
 	hs := health.NewServer()

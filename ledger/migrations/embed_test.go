@@ -16,7 +16,7 @@ func TestFSHoldsAllMigrations(t *testing.T) {
 	onDisk, err := filepath.Glob("*.sql")
 	require.NoError(t, err)
 
-	assert.Equal(t, []string{"00001_create_budgets.sql", "00002_create_expenses.sql"}, embedded)
+	assert.Equal(t, []string{"00001_create_budgets.sql", "00002_create_expenses.sql", "00003_user_scope.sql"}, embedded)
 	assert.Equal(t, onDisk, embedded, "все .sql каталога встроены")
 
 	for _, name := range embedded {

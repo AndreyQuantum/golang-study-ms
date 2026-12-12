@@ -6,8 +6,11 @@ package ledger.v1;
 
 option go_package = "github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1;ledgerv1";
 
+// Данные изолированы по пользователям: каждый запрос несёт user_id, и сервис видит и меняет только данные этого
+// пользователя. Gateway берёт user_id из проверенного JWT.
+//
 // Ошибки, общие для всех методов:
-//   INVALID_ARGUMENT    - ошибка валидации; сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
+//   INVALID_ARGUMENT    - ошибка валидации (в том числе user_id <= 0, поле "user_id"); сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
 //   FAILED_PRECONDITION - "budget exceeded" (транзакция превышает бюджет категории);
 //   DEADLINE_EXCEEDED, CANCELED - истёк дедлайн или вызов отменён;
 //   INTERNAL            - "internal error" (подробности только в логе сервера).
@@ -48,11 +51,16 @@ message Transaction {
 
 message SetBudgetRequest {
   Budget budget = 1;
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 2;
 }
 
 message SetBudgetResponse {}
 
-message ListBudgetsRequest {}
+message ListBudgetsRequest {
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 1;
+}
 
 message ListBudgetsResponse {
   repeated Budget budgets = 1;
@@ -60,13 +68,18 @@ message ListBudgetsResponse {
 
 message AddTransactionRequest {
   Transaction transaction = 1;
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 2;
 }
 
 message AddTransactionResponse {
   Transaction transaction = 1;
 }
 
-message ListTransactionsRequest {}
+message ListTransactionsRequest {
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 1;
+}
 
 message ListTransactionsResponse {
   repeated Transaction transactions = 1;
@@ -76,12 +89,14 @@ message GetReportSummaryRequest {
   // YYYY-MM-DD; пустая строка - граница не задана (ошибка валидации).
   string from = 1;
   string to = 2;
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 3;
 }
 
 message CategoryTotal {
   string category = 1;
   double total = 2;
-  // Только у категорий с бюджетом.
+  // Только у категорий с бюджетом. Месячный лимит x число календарных месяцев, которые задевает интервал отчёта.
   optional double budget = 3;
   optional double percent_of_budget = 4;
 }
@@ -131,13 +146,18 @@ message ImportTransactionsRequest {
   // Мягкий дедлайн импорта в миллисекундах (0 - нет). Клиент ставит его чуть меньше своего дедлайна,
   // чтобы при таймауте успеть получить частичную сводку.
   int64 soft_timeout_ms = 3;
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 4;
 }
 
 message ImportTransactionsResponse {
   ImportSummary summary = 1;
 }
 
-message ExportTransactionsCSVRequest {}
+message ExportTransactionsCSVRequest {
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 1;
+}
 
 message ExportTransactionsCSVResponse {
   bytes data = 1;
@@ -147,6 +167,8 @@ message ImportTransactionsCSVRequest {
   bytes data = 1;
   int32 workers = 2;
   int64 soft_timeout_ms = 3;
+  // Пользователь, чьи данные читаются или меняются; > 0.
+  int64 user_id = 4;
 }
 
 message ImportTransactionsCSVResponse {

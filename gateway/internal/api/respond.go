@@ -34,6 +34,8 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // Порядок важен: ошибки предметной области (409, 400) приоритетнее ошибок контекста.
 // Истёкший дедлайн или отмена запроса (в том числе когда клиент отключился) дают 504 на любом endpoint.
 // Недоступный ledger (gRPC UNAVAILABLE, ledgerclient.ErrUnavailable) - 503, если запрос ещё жив.
+// Сообщение больше лимита gRPC (ledgerclient.ErrMessageTooLarge: ответ ledger или отказ сервера по размеру запроса) -
+// 500 с понятным текстом.
 func writeServiceError(w http.ResponseWriter, r *http.Request, op string, err error) {
 	var ve *ledger.ValidationError
 	switch {
@@ -48,6 +50,9 @@ func writeServiceError(w http.ResponseWriter, r *http.Request, op string, err er
 		// драйвер или транзакция могли вернуть ошибку, не оборачивающую ctx.Err(), но запрос уже просрочен или отменён
 		log.Printf("%s: %v (request context: %v)", op, err, r.Context().Err())
 		writeError(w, http.StatusGatewayTimeout, "request timeout")
+	case errors.Is(err, ledgerclient.ErrMessageTooLarge):
+		log.Printf("%s: %v", op, err)
+		writeError(w, http.StatusInternalServerError, "ledger message too large")
 	case isLedgerUnavailable(err):
 		log.Printf("%s: %v", op, err)
 		writeError(w, http.StatusServiceUnavailable, "ledger service unavailable")

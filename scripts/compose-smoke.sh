@@ -37,6 +37,11 @@ contains() {
   case "$3" in *"$2"*) ok "$1" ;; *) fail "$1 (ожидалось '$2', получено '$3')" ;; esac
 }
 
+# contains_re "описание" "ERE" "текст": то же, что contains, но шаблон - расширенное регулярное выражение.
+contains_re() {
+  if printf '%s' "$3" | grep -Eq -- "$2"; then ok "$1"; else fail "$1 (ожидалось /$2/, получено '$3')"; fi
+}
+
 # http "описание" код метод путь [тело [Content-Type]]; тело "@файл" - из файла. С непустым TOKEN шлёт Authorization.
 # Тело ответа - в BODY, заголовки - в HEADERS.
 http() {
@@ -174,8 +179,8 @@ contains "отчёт: процент от бюджета" '{"category":"smoke","
 contains "отчёт: бюджет без расходов" '{"category":"кино","total":0,"budget":100,"percent_of_budget":0}' "$BODY"
 http "GET /api/reports/summary повторно" 200 GET "/api/reports/summary?from=2025-09-10&to=2025-09-10"
 logs=$($DC logs ledger 2>&1)
-contains "лог ledger: cache miss" "cache miss report:summary:2025-09-10:2025-09-10" "$logs"
-contains "лог ledger: cache hit" "cache hit report:summary:2025-09-10:2025-09-10" "$logs"
+contains_re "лог ledger: cache miss" "cache miss report:summary:[0-9]+:2025-09-10:2025-09-10" "$logs"
+contains_re "лог ledger: cache hit" "cache hit report:summary:[0-9]+:2025-09-10:2025-09-10" "$logs"
 http "отчёт с from позже to" 400 GET "/api/reports/summary?from=2025-09-30&to=2025-09-01"
 
 echo "== 10. ledger недоступен - 503, после перезапуска снова 200"

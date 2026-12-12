@@ -16,6 +16,7 @@ import (
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 )
 
 func TestGRPCAddrFromEnv(t *testing.T) {
@@ -65,7 +66,7 @@ func (r *recorder) deps() deps {
 			if r.newErr != nil {
 				return nil, nil, r.newErr
 			}
-			return ledger.NewInMemory(), func() error { r.step("close"); return nil }, nil
+			return ledgertest.NewInMemory(), func() error { r.step("close"); return nil }, nil
 		},
 	}
 }
@@ -102,10 +103,10 @@ func TestRunServesLedgerAndHealth(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 
 	svc := ledgerclient.New(conn)
-	require.NoError(t, svc.SetBudget(context.Background(), ledger.Budget{Category: "еда", Limit: 500}))
-	budgets, err := svc.ListBudgets(context.Background())
+	require.NoError(t, svc.SetBudget(context.Background(), testUser, ledger.Budget{Category: "еда", Limit: 500}))
+	budgets, err := svc.ListBudgets(context.Background(), testUser)
 	require.NoError(t, err)
-	assert.Equal(t, []ledger.Budget{{Category: "еда", Limit: 500}}, budgets)
+	assert.Equal(t, []ledger.Budget{{UserID: testUser, Category: "еда", Limit: 500}}, budgets)
 
 	hc, err := healthpb.NewHealthClient(conn).Check(context.Background(), &healthpb.HealthCheckRequest{})
 	require.NoError(t, err)
@@ -144,3 +145,6 @@ func TestRunErrors(t *testing.T) {
 		})
 	}
 }
+
+// testUser - пользователь, от имени которого тесты вызывают сервис.
+const testUser int64 = 1

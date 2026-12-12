@@ -18,6 +18,7 @@ type routerConfig struct {
 	authOn     bool // задана WithAuth
 	authClient authv1.AuthServiceClient
 	jwtSecret  []byte
+	readiness  []ReadinessCheck
 }
 
 // RouterOption настраивает NewRouter.
@@ -35,8 +36,9 @@ func WithTimeout(d time.Duration) RouterOption {
 // WithAuth включает аутентификацию: публичные POST /api/auth/register и /api/auth/login (вызовы gRPC AuthService
 // через client) и проверку JWT секретом jwtSecret на остальных маршрутах /api/*.
 //
-// Без этой опции маршрутов /api/auth нет и токен не проверяется: так работают юнит-тесты, которые собирают
-// роутер вызовом NewRouter(svc). Gateway (main.go) передаёт WithAuth всегда.
+// Без этой опции маршрутов /api/auth нет и токен не проверяется, но и пользователя в контексте не появляется
+// (его кладёт RequireJWT): обработчики данных отвечают 401. Юнит-тесты подставляют пользователя своей обёрткой
+// (testRouter). Gateway (main.go) передаёт WithAuth всегда.
 // nil-клиент - ошибка конфигурации, NewRouter паникует; пустой секрет не отключает проверку (любой токен - 401).
 func WithAuth(client authv1.AuthServiceClient, jwtSecret []byte) RouterOption {
 	return func(c *routerConfig) {
@@ -46,7 +48,8 @@ func WithAuth(client authv1.AuthServiceClient, jwtSecret []byte) RouterOption {
 	}
 }
 
-// NewRouter собирает HTTP API поверх ledger.Service. Публичны всегда /ping и /swagger/*; с WithAuth публичны ещё
+// NewRouter собирает HTTP API поверх ledger.Service. Обработчики данных берут пользователя из UserFromContext и передают
+// его id в сервис: данные разных пользователей изолированы. Публичны всегда /ping, /ready и /swagger/*; с WithAuth публичны ещё
 // /api/auth/register и /api/auth/login, а остальные /api/* требуют заголовок Authorization: Bearer <jwt>.
 func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	cfg := routerConfig{timeout: DefaultRequestTimeout}
@@ -71,6 +74,9 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	r.Get("/ping", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"message": "pong"})
 	})
+
+	// /ready - readiness: проверяет ledger и auth (WithReadiness); /ping остаётся liveness.
+	r.Get("/ready", ready(cfg.readiness))
 
 	r.Get("/swagger", swaggerRedirect)
 	r.Get("/swagger/", swaggerUI)

@@ -1,5 +1,6 @@
-// Package ledgerv1 - gRPC-контракт сервиса Ledger (ledger.v1.LedgerService): ledger.proto и сгенерированный по нему код.
-// Пересборка из каталога ledger: go generate ./api/ledgerv1 (нужны protoc, protoc-gen-go и protoc-gen-go-grpc в PATH).
+// Package ledgerv1 - сгенерированный gRPC-контракт сервиса Ledger (ledger.v1.LedgerService).
+// Исходник контракта: proto/ledger/v1/ledger.proto в корне репозитория. Пересборка: scripts/gen-proto.sh
+// (без локального protoc, в контейнере golang:1.26) или `make proto`.
 package ledgerv1
 
-//go:generate protoc --proto_path=. --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative ledger.proto
+//go:generate bash ../../../scripts/gen-proto.sh
