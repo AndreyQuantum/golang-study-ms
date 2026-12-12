@@ -8,14 +8,18 @@
 
 ## 0. Стенд
 
-Поднять стенд (db, redis, ledger, auth, gateway) по инструкции из [корневого README](../README.md): скопировать `.env.example` в `.env` и выполнить
+Поднять стенд (db, redis, ledger, auth, gateway) по инструкции из [корневого README](../README.md): создать `.env` (`make env` или `cp .env.example .env`) и выполнить
 
 ```sh
 docker compose up -d --build
 docker compose ps        # все сервисы healthy
 curl http://localhost:8080/ping
 # {"message":"pong"}
+curl http://localhost:8080/ready
+# {"status":"ready"}
 ```
+
+Для Google-таблицы стенд должен быть доступен из интернета: на VPS ([gateway/README_DEPLOY.md](../gateway/README_DEPLOY.md)) либо через временный туннель (шаг 3, путь А).
 
 Ожидаемые цифры ниже верны для **чистой базы**. Если стенд уже использовался, начните с `docker compose down -v` (удаляет тома с данными) и поднимите его заново.
 Документация API: Swagger UI на http://localhost:8080/swagger/.
@@ -61,14 +65,14 @@ curl -i http://localhost:8080/api/transactions -H "Authorization: Bearer not-a-j
 # {"error":"missing or invalid token"}
 ```
 
-`/ping`, `/swagger/`, регистрация и вход работают без токена, всё остальное под `/api` - только с ним.
+`/ping`, `/ready`, `/swagger/`, регистрация и вход работают без токена, всё остальное под `/api` - только с ним.
 
 ## 3. Загрузка данных
 
 Выберите **один** путь: оба загружают одни и те же 22 траты, и повтор на той же базе их задвоит.
 
-Порядок важен: **сначала траты, потом бюджеты.** Лимит проверяется при добавлении траты (сумма категории вместе с новой тратой не больше лимита),
-а новый бюджет не пересчитывает уже внесённые траты. Так мы вносим фактические траты месяца, затем задаём лимиты и смотрим, где их превысили.
+Порядок важен: **сначала траты, потом бюджеты.** Лимит бюджета - на календарный месяц; он проверяется при добавлении траты (траты категории за месяц её даты вместе с новой не больше лимита),
+а новый бюджет не пересчитывает уже внесённые траты. Все 22 траты - сентябрь 2025, поэтому для них лимит месяца и лимит за весь период совпадают. Так мы вносим фактические траты месяца, затем задаём лимиты и смотрим, где их превысили.
 Если сначала задать бюджеты, лишние траты «развлечений» будут отклонены с `budget exceeded`, и перерасхода в отчёте не будет.
 
 ### Путь А: Google-таблица
@@ -108,10 +112,10 @@ done
 Сводка импорта CSV с ошибками - номера строк файла (`line`, заголовок - строка 1). Отказы не меняют данные, поэтому шаг можно выполнить в любой момент:
 
 ```sh
-printf 'date,category,amount\n2025-09-30,еда,-1\n30.09.2025,еда,5\n' | \
+printf 'date,category,amount\n2025-09-30,еда,0\n2025/09/30,еда,5\n' | \
   curl -s -X POST http://localhost:8080/api/transactions/import \
     -H "Authorization: Bearer $TOKEN" -H "Content-Type: text/csv" --data-binary @-
-# 200 {"accepted":0,"rejected":2,"errors":[{"line":2,"error":"amount must be positive"},{"line":3,"error":"date must be in YYYY-MM-DD format"}]}
+# 200 {"accepted":0,"rejected":2,"errors":[{"line":2,"error":"amount must be positive"},{"line":3,"error":"date must be in YYYY-MM-DD or DD.MM.YYYY format"}]}
 ```
 
 ## 4. Отчёт
@@ -158,6 +162,7 @@ curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30
 
 Правила отчёта: категории - объединение категорий с тратами за период и категорий с бюджетом (поэтому есть «образование» с нулём), сортировка по имени;
 `budget` и `percent_of_budget` есть только у категорий с бюджетом; процент = потрачено / бюджет * 100 с округлением до 2 знаков.
+Отчёт за один месяц показывает месячный лимит как есть; за несколько месяцев `budget` = лимит x число задетых календарных месяцев.
 
 ### В таблице
 
@@ -232,7 +237,38 @@ curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30
 # total 76191.25, еда: total 17961, percent_of_budget 99.78; в логе ledger снова cache miss
 ```
 
-## 7. Завершение
+## 7. Помесячный лимит, банковская выписка и изоляция пользователей
+
+**Помесячный лимит.** Трата прошлого месяца не блокирует текущий (бюджет и даты - любые, ниже категория, которой нет в демо-данных):
+
+```sh
+curl -s -X POST http://localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"category":"monthly","limit":100}'
+curl -s -X POST http://localhost:8080/api/transactions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"amount":100,"category":"monthly","date":"2025-10-15"}'
+# 201: октябрь использован целиком
+curl -s -X POST http://localhost:8080/api/transactions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"amount":100,"category":"monthly","date":"2025-11-15"}'
+# 201: в ноябре лимит свой
+curl -s -X POST http://localhost:8080/api/transactions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"amount":1,"category":"monthly","date":"2025-11-16"}'
+# 409 {"error":"budget exceeded"}
+curl -s "http://localhost:8080/api/reports/summary?from=2025-10-01&to=2025-12-31" -H "Authorization: Bearer $TOKEN"
+# {"from":"2025-10-01","to":"2025-12-31","total":200,"categories":[{"category":"monthly","total":200,"budget":300,"percent_of_budget":66.67}]}
+```
+
+**Банковская выписка и второй пользователь.** [sheets/examples/bank-statement.csv](../sheets/examples/bank-statement.csv) - выписка с разделителем `;`, русскими заголовками, датами
+`DD.MM.YYYY HH:MM:SS`, десятичной запятой и расходами со знаком минус. Загрузим её от имени второго пользователя: у него нет бюджетов, а данные первого он не видит.
+
+```sh
+curl -s -X POST http://localhost:8080/api/auth/register -H "Content-Type: application/json" -d '{"email":"demo2@example.com","password":"secret123"}'
+TOKEN2=$(curl -s -X POST http://localhost:8080/api/auth/login -H "Content-Type: application/json" -d '{"email":"demo2@example.com","password":"secret123"}' \
+  | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+curl -s -X POST "http://localhost:8080/api/transactions/import?workers=1" -H "Authorization: Bearer $TOKEN2" -H "Content-Type: text/csv" \
+  --data-binary @sheets/examples/bank-statement.csv
+# 200 {"accepted":6,"rejected":1,"errors":[{"line":6,"error":"income row skipped"}]}
+```
+
+Шесть расходов приняты (суммы берутся по модулю), строка дохода (зарплата, `+120 000,00`) отклонена с номером строки файла. Отчёт второго пользователя за сентябрь
+(`GET /api/reports/summary?from=2025-09-01&to=2025-09-30` с `$TOKEN2`) даёт `total` 44340.5 и ни одной категории с бюджетом, а отчёт первого пользователя с `$TOKEN` не изменился.
+
+## 8. Завершение
 
 ```sh
 docker compose down      # данные остаются в томах

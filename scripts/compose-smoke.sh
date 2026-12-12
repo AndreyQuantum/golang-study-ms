@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Проверка стенда docker compose итогового проекта: сборка образов, пять сервисов (db, redis, ledger, auth, gateway),
 # healthcheck, миграции при старте (-migrate), регистрация и вход, все эндпоинты с токеном, 401 без токена, CSV,
-# отчёт с процентом от бюджета, cache hit в логах ledger, Swagger, 503 при остановленном ledger, graceful shutdown.
+# отчёт с процентом от бюджета, cache hit в логах ledger, Swagger, /ready, изоляция данных пользователей, импорт банковской
+# выписки, помесячный лимит бюджета, работа при остановленном Redis, быстрые 503 и /ready 503 при остановленном ledger,
+# graceful shutdown.
 # Поднимает отдельный проект finalsmoke на нестандартных портах и сносит только его; рабочий стенд и его .env не трогает.
 # KEEP=1 - не сносить стенд в конце. Код выхода: 0 все проверки прошли, 1 есть провалы, 2 не выполнены предусловия.
 set -u
@@ -65,13 +67,21 @@ utf8_file() {
 # Тело ответа - в BODY, заголовки - в HEADERS.
 http() {
   local desc=$1 want=$2 method=$3 path=$4 body=${5:-} ctype=${6:-application/json} code
-  local args=(-s -o "$TMPBODY_W" -D "$TMPHDR_W" -w '%{http_code}' -X "$method" "$BASE$path")
+  local args=(-s -o "$TMPBODY_W" -D "$TMPHDR_W" -w '%{http_code} %{time_total}' -X "$method" "$BASE$path")
   [ -n "$TOKEN" ] && args+=(-H "Authorization: Bearer $TOKEN")
   [ -n "$body" ] && args+=(-H "Content-Type: $ctype" --data-binary "$body")
   code=$(curl "${args[@]}")
+  ELAPSED=${code#* }   # время запроса в секундах (например 0.012); пригодится within
+  code=${code%% *}
   BODY=$(cat "$TMPBODY" 2>/dev/null)
   HEADERS=$(cat "$TMPHDR" 2>/dev/null)
   if [ "$code" = "$want" ]; then ok "$desc: $code"; else fail "$desc: ожидался $want, получен $code, тело: $BODY"; fi
+}
+
+# within "описание" максимум_секунд: сравнивает ELAPSED последнего запроса http с пределом (дробные секунды)
+within() {
+  if awk -v e="${ELAPSED:-999}" -v m="$2" 'BEGIN { exit !(e + 0 <= m + 0) }'; then ok "$1: ${ELAPSED}с (предел ${2}с)"
+  else fail "$1: ${ELAPSED}с дольше предела ${2}с"; fi
 }
 
 wait_healthy() { # сервис, секунд
@@ -129,6 +139,8 @@ contains "лог gateway: адреса сервисов" "ledger gRPC: ledger:50
 echo "== 4. публичные маршруты"
 http "GET /ping" 200 GET /ping
 contains "ping содержит pong" pong "$BODY"
+http "GET /ready" 200 GET /ready
+contains "ready: статус" '"status":"ready"' "$BODY"
 http "GET /swagger/" 200 GET /swagger/
 contains "Swagger UI" "swagger-ui" "$BODY"
 http "GET /swagger/openapi.yaml" 200 GET /swagger/openapi.yaml
@@ -178,9 +190,9 @@ contains "bulk: отклонён один" '"rejected":1' "$BODY"
 
 echo "== 8. CSV"
 http "POST /api/transactions/import" 200 POST "/api/transactions/import?workers=2" \
-  "$(utf8_file $'date,category,amount,description\n2025-09-13,такси,10,вокзал\n2025-09-14,такси,-1,\n14.09.2025,такси,5,\n')" "text/csv"
+  "$(utf8_file $'date,category,amount,description\n2025-09-13,такси,10,вокзал\n2025-09-14,такси,0,\n2025/09/14,такси,5,\n')" "text/csv"
 contains "csv: принята одна строка" '"accepted":1' "$BODY"
-contains "csv: ошибки по строкам" '{"line":3,"error":"amount must be positive"},{"line":4,"error":"date must be in YYYY-MM-DD format"}' "$BODY"
+contains "csv: ошибки по строкам" '{"line":3,"error":"amount must be positive"},{"line":4,"error":"date must be in YYYY-MM-DD or DD.MM.YYYY format"}' "$BODY"
 http "импорт CSV без колонки amount" 400 POST /api/transactions/import "$(utf8_file $'date,category\n2025-09-13,такси\n')" "text/csv"
 if [ -f sheets/examples/transactions.csv ]; then
   http "импорт sheets/examples/transactions.csv" 200 POST /api/transactions/import "@sheets/examples/transactions.csv" "text/csv"
@@ -202,14 +214,76 @@ contains_re "лог ledger: cache miss" "cache miss report:summary:[0-9]+:2025-0
 contains_re "лог ledger: cache hit" "cache hit report:summary:[0-9]+:2025-09-10:2025-09-10" "$logs"
 http "отчёт с from позже to" 400 GET "/api/reports/summary?from=2025-09-30&to=2025-09-01"
 
-echo "== 10. ledger недоступен - 503, после перезапуска снова 200"
+echo "== 9a. помесячный бюджет: трата прошлого месяца не блокирует текущий"
+http "POST /api/budgets (monthly, лимит 100)" 201 POST /api/budgets '{"category":"monthly","limit":100}'
+http "трата 100 в октябре" 201 POST /api/transactions '{"amount":100,"category":"monthly","date":"2025-10-15"}'
+http "ещё 1 в октябре - лимит месяца исчерпан" 409 POST /api/transactions '{"amount":1,"category":"monthly","date":"2025-10-20"}'
+http "трата 100 в ноябре - новый месяц" 201 POST /api/transactions '{"amount":100,"category":"monthly","date":"2025-11-15"}'
+http "ещё 1 в ноябре" 409 POST /api/transactions '{"amount":1,"category":"monthly","date":"2025-11-16"}'
+http "отчёт за октябрь" 200 GET "/api/reports/summary?from=2025-10-01&to=2025-10-31"
+contains "октябрь: бюджет = лимит месяца" '{"category":"monthly","total":100,"budget":100,"percent_of_budget":100}' "$BODY"
+http "отчёт за квартал" 200 GET "/api/reports/summary?from=2025-10-01&to=2025-12-31"
+contains "квартал: бюджет = лимит x 3 месяца" '{"category":"monthly","total":200,"budget":300,"percent_of_budget":66.67}' "$BODY"
+
+echo "== 9b. изоляция данных пользователей"
+TOKEN1=$TOKEN
+http "регистрация второго пользователя" 201 POST /api/auth/register '{"email":"smoke2@example.com","password":"secret123"}'
+http "вход второго пользователя" 200 POST /api/auth/login '{"email":"smoke2@example.com","password":"secret123"}'
+TOKEN=$(printf '%s' "$BODY" | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+http "второй: GET /api/transactions" 200 GET /api/transactions
+[ "$BODY" = "[]" ] && ok "второй пользователь не видит транзакции первого" || fail "второй видит чужие транзакции: $BODY"
+http "второй: GET /api/budgets" 200 GET /api/budgets
+[ "$BODY" = "[]" ] && ok "второй пользователь не видит бюджеты первого" || fail "второй видит чужие бюджеты: $BODY"
+http "второй: отчёт за период первого" 200 GET "/api/reports/summary?from=2025-09-01&to=2025-09-30"
+contains "второй: пустой отчёт" '"total":0' "$BODY"
+http "второй: экспорт CSV" 200 GET /api/transactions/export.csv
+contains "второй: в экспорте нет чужих строк" "id,date,category,amount,description" "$BODY"
+case "$BODY" in *lunch*) fail "второй: в экспорте чужая транзакция" ;; *) ok "второй: экспорт без транзакций первого" ;; esac
+http "второй: свой бюджет smoke с другим лимитом" 201 POST /api/budgets '{"category":"smoke","limit":1000}'
+http "второй: трата 900 в категории smoke (у первого лимит исчерпан)" 201 POST /api/transactions '{"amount":900,"category":"smoke","date":"2025-09-10"}'
+TOKEN=$TOKEN1
+http "первый: бюджеты без изменений" 200 GET /api/budgets
+contains "первый: лимит smoke по-прежнему 500" '{"category":"smoke","limit":500}' "$BODY"
+http "первый: транзакции без чужой траты" 200 GET /api/transactions
+case "$BODY" in *'"amount":900'*) fail "первый видит транзакцию второго" ;; *) ok "первый не видит транзакции второго" ;; esac
+
+echo "== 9c. импорт банковской выписки (sheets/examples/bank-statement.csv: разделитель ;, русские заголовки, DD.MM.YYYY, десятичная запятая)"
+http "импорт bank-statement.csv" 200 POST "/api/transactions/import?workers=1" "@sheets/examples/bank-statement.csv" "text/csv"
+contains "выписка: принято 6 расходов" '"accepted":6' "$BODY"
+contains "выписка: отклонена 1 строка дохода" '"rejected":1' "$BODY"
+contains "выписка: доход отклонён с номером строки" '"line":6,"error":"income row skipped"' "$BODY"
+http "экспорт после импорта выписки" 200 GET /api/transactions/export.csv
+contains "выписка: расход как положительная сумма" "2025-09-02,еда,2350.5,Покупка продуктов на неделю" "$BODY"
+contains "выписка: дата без времени" "2025-09-01,жильё,35000," "$BODY"
+
+echo "== 9d. Redis остановлен: запись и отчёт работают из БД"
+$DC stop redis >/dev/null 2>&1
+http "POST /api/transactions при остановленном Redis" 201 POST /api/transactions '{"amount":7,"category":"nolimit","description":"redis-down","date":"2025-09-20"}'
+within "запись без Redis не задерживается" 3
+http "GET /api/reports/summary при остановленном Redis" 200 GET "/api/reports/summary?from=2025-09-20&to=2025-09-20"
+contains "отчёт без кеша считается из БД" '"total":7' "$BODY"
+within "отчёт без Redis не задерживается" 3
+http "GET /api/budgets при остановленном Redis" 200 GET /api/budgets
+$DC start redis >/dev/null 2>&1
+wait_healthy redis 60
+http "POST /api/transactions после запуска Redis" 201 POST /api/transactions '{"amount":3,"category":"nolimit","description":"redis-up","date":"2025-09-21"}'
+
+echo "== 10. ledger недоступен - быстрые 503 и /ready 503, после перезапуска снова 200"
 $DC stop ledger >/dev/null 2>&1
+http "GET /ready при остановленном ledger" 503 GET /ready
+contains "текст /ready 503" "ledger not ready" "$BODY"
+within "/ready отвечает быстро" 4
 http "GET /api/budgets при остановленном ledger" 503 GET /api/budgets
 contains "текст 503" "ledger service unavailable" "$BODY"
+within "503 без долгого ожидания соединения" 4
+http "POST /api/transactions при остановленном ledger" 503 POST /api/transactions '{"amount":1,"category":"nolimit","date":"2025-09-22"}'
+within "503 на записи" 4
+http "GET /ping при остановленном ledger (liveness)" 200 GET /ping
 $DC start ledger >/dev/null 2>&1
 wait_healthy ledger 60
 http "GET /api/transactions после перезапуска ledger" 200 GET /api/transactions
 contains "данные сохранились" "lunch" "$BODY"
+http "GET /ready после перезапуска ledger" 200 GET /ready
 
 echo "== 11. graceful shutdown"
 stop_graceful gateway "gateway stopped"

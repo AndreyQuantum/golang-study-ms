@@ -21,7 +21,7 @@ JWT_SECRET="<тот же, что у auth, от 32 байт>" go run .
 
 | Переменная        | По умолчанию      | Описание |
 |-------------------|-------------------|----------|
-| `JWT_SECRET`      | —                 | **обязателен**, не короче 32 байт, тот же, что у auth: gateway выдаёт токены через auth, а проверяет их сам этим секретом |
+| `JWT_SECRET`      | —                 | **обязателен**, не короче 32 байт, тот же, что у auth: gateway выдаёт токены через auth, а проверяет их сам этим секретом. Заглушка из `.env.example` (`change-me-to-a-random-string-of-32-plus-bytes`) принимается, но в лог пишется `WARNING: JWT_SECRET is the placeholder` |
 | `LEDGER_ADDR`     | `localhost:50051` | адрес gRPC ledger |
 | `AUTH_ADDR`       | `localhost:50052` | адрес gRPC auth |
 | `HTTP_ADDR`       | `:8080`           | адрес HTTP-сервера |
@@ -30,23 +30,31 @@ JWT_SECRET="<тот же, что у auth, от 32 байт>" go run .
 Без `JWT_SECRET`, с коротким секретом или неверным `REQUEST_TIMEOUT` gateway не стартует и пишет причину в лог; сам секрет в лог не попадает (только длина).
 Соединения gRPC ленивые, поэтому gateway стартует и без ledger и auth: пока сервис не запущен, запросы к нему получают 503
 (`{"error":"ledger service unavailable"}`, `{"error":"auth service unavailable"}`), а после его запуска работают без перезапуска gateway.
+Соединение пробуется не дольше секунды (`MinConnectTimeout`, быстрый backoff, keepalive), поэтому 503 приходит за доли секунды, а не 504 по таймауту.
+Размер ответа ledger ограничен 64 MiB (`MaxCallRecvMsgSize`): больший ответ (`RESOURCE_EXHAUSTED`) даёт 500 `{"error":"ledger message too large"}`.
+Публичный `GET /ready` проверяет ledger и auth по `grpc.health.v1` (до 1 секунды на каждый): 200 `{"status":"ready"}` или 503 `{"error":"ledger not ready"}` / `{"error":"auth not ready"}`;
+`GET /ping` - только liveness и отвечает 200, пока жив процесс.
 SIGINT или SIGTERM: сервер дожидается текущих запросов (`Shutdown`), закрывает gRPC-соединения и пишет `gateway stopped`.
 Образ: `docker build -f gateway/Dockerfile -t cashapp-gateway .` из корня репозитория.
 
 ## Как gateway получает сервис
 
 ```go
-ledgerConn, err := grpc.NewClient(cfg.LedgerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-authConn, err := grpc.NewClient(cfg.AuthAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+ledgerConn, err := grpc.NewClient(cfg.LedgerAddr, dialOptions()...)   // без TLS, лимит ответа 64 MiB, быстрый backoff, keepalive (grpcconn.go)
+authConn, err := grpc.NewClient(cfg.AuthAddr, dialOptions()...)
 svc := ledgerclient.New(ledgerConn)          // ledger.Service поверх gRPC
 srv := &http.Server{Addr: cfg.HTTPAddr, Handler: api.NewRouter(svc,
 	api.WithTimeout(cfg.RequestTimeout),
 	api.WithAuth(authv1.NewAuthServiceClient(authConn), []byte(cfg.JWTSecret)),
+	api.WithReadiness(
+		api.ReadinessCheck{Name: "ledger", Check: healthCheck(ledgerConn)},
+		api.ReadinessCheck{Name: "auth", Check: healthCheck(authConn)},
+	),
 )}
 ```
 
 `ledgerclient` возвращает те же доменные ошибки, что сервис в процессе (`ledger.ErrBudgetExceeded`, `*ledger.ValidationError`, `context.DeadlineExceeded`),
-поэтому handlers не знают, что ledger живёт в другом процессе: в тестах роутер собирают на `ledger.NewInMemory()`, в `main.go` - на gRPC-клиенте.
+поэтому handlers не знают, что ledger живёт в другом процессе: в тестах роутер собирают на `ledgertest.NewInMemory()`, в `main.go` - на gRPC-клиенте.
 Что это одно и то же поведение, проверяет контрактный тест `ledger/ledgerclient/contract_test.go`.
 
 `api.NewRouter(svc, opts...)` создаёт `Handler` с полем `svc ledger.Service`, а обработчики - его методы. Опции:
@@ -55,13 +63,15 @@ srv := &http.Server{Addr: cfg.HTTPAddr, Handler: api.NewRouter(svc,
 |-------|------------|
 | `api.WithTimeout(d)` | таймаут запроса (по умолчанию `api.DefaultRequestTimeout` = 2s), `d <= 0` игнорируется |
 | `api.WithAuth(client authv1.AuthServiceClient, jwtSecret []byte)` | включает `/api/auth/register`, `/api/auth/login` (вызовы gRPC через `client`) и проверку JWT секретом `jwtSecret` на остальных `/api/*` |
+| `api.WithReadiness(checks ...ReadinessCheck)` | проверки зависимостей для `GET /ready`; без них `/ready` отвечает 200, как `/ping` |
 
 Без `WithAuth` маршрутов `/api/auth` нет и токен не проверяется - так собирают роутер юнит-тесты (`NewRouter(svc)`); gateway `main.go` передаёт `WithAuth` всегда.
 `WithAuth(nil, ...)` - ошибка конфигурации: `NewRouter` паникует, защита молча не выключается. Пустой секрет тоже не выключает проверку - любой токен получит 401.
 
 В gateway нет импортов `database/sql`, pgx, Redis, `ledger/internal/...` и `auth/internal/...` (internal-пакеты Go запрещает для другого модуля); из модуля ledger
-разрешены только корневой пакет `ledger` (интерфейс и типы), `ledger/api/ledgerv1` и `ledger/ledgerclient`, из модуля auth - только `auth/api/authv1`
-(gRPC-контракт) и `auth/token` (проверка JWT). Это проверяет `gateway/arch_test.go`, в том числе для импортов тестов. Типы `ledger.Transaction`, `ledger.Budget`,
+разрешены только корневой пакет `ledger` (интерфейс и типы), `ledger/api/ledgerv1`, `ledger/ledgerclient` и (в тестах) `ledger/ledgertest`, из модуля auth - только `auth/api/authv1`
+(gRPC-контракт) и `auth/token` (проверка JWT). Фабрики с БД (`ledger/ledgerapp`) живут отдельно, поэтому в транзитивных зависимостях gateway нет `database/sql`, pgx, go-redis и goose.
+Это проверяет `gateway/arch_test.go` по `go list -deps -test`, то есть и для зависимостей зависимостей, и для тестов. Типы `ledger.Transaction`, `ledger.Budget`,
 `ledger.ValidationError` и `ledger.ErrBudgetExceeded` - алиасы публичного пакета `ledger`. Прежние маршруты сохранили контракт (коды, формат `{"error":"..."}`, DTO);
 в итоговом проекте добавились аутентификация, CSV, Swagger и поля `budget`/`percent_of_budget` в отчёте.
 
@@ -93,7 +103,8 @@ Middleware `Timeout(d)` оборачивает все маршруты, вклю
 
 | Метод  | Путь                    | Токен | Описание                                         | Успех |
 |--------|-------------------------|-------|--------------------------------------------------|-------|
-| `GET`  | `/ping`                 | нет   | `{"message":"pong"}`                             | 200   |
+| `GET`  | `/ping`                 | нет   | liveness: `{"message":"pong"}`                   | 200   |
+| `GET`  | `/ready`                | нет   | readiness: ledger и auth отвечают на `grpc.health.v1` | 200, иначе 503 |
 | `GET`  | `/swagger/`             | нет   | Swagger UI (`/swagger` - редирект 301 сюда)      | 200   |
 | `GET`  | `/swagger/openapi.yaml` | нет   | спецификация OpenAPI 3.0, `application/yaml`    | 200   |
 | `POST` | `/api/auth/register`    | нет   | регистрация `{"email","password"}` -> `{"id","email"}` | 201 |
@@ -101,7 +112,7 @@ Middleware `Timeout(d)` оборачивает все маршруты, вклю
 | `POST` | `/api/transactions`     | да    | Добавить транзакцию                              | 201   |
 | `POST` | `/api/transactions/bulk` | да   | Пакетный импорт массива транзакций, `?workers=` | 200   |
 | `POST` | `/api/transactions/import` | да | Импорт CSV, `?workers=`                          | 200   |
-| `GET`  | `/api/transactions/export.csv` | да | Экспорт всех транзакций в CSV             | 200   |
+| `GET`  | `/api/transactions/export.csv` | да | Экспорт транзакций пользователя в CSV     | 200   |
 | `GET`  | `/api/transactions`     | да    | Список транзакций (новые сверху)                 | 200   |
 | `POST` | `/api/budgets`          | да    | Создать или обновить бюджет                      | 201   |
 | `GET`  | `/api/budgets`          | да    | Список бюджетов                                  | 200   |
@@ -132,7 +143,7 @@ Email и пароль проверяет сервис Auth (email коррект
 локально функцией `token.Verify(secret, raw, time.Now())` из `auth/token` (HS256, `iss` = `cashapp-auth`, срок `exp`), сервис Auth на каждый запрос не вызывается.
 Секрет - тот же `JWT_SECRET`, что у сервиса Auth. Нет заголовка, другая схема, мусор, чужая подпись, просроченный токен - 401
 `{"error":"missing or invalid token"}` и заголовок `WWW-Authenticate: Bearer`; причина наружу не отдаётся, сервис ledger не вызывается.
-Проверенный пользователь лежит в контексте запроса, и его id обработчики данных передают в ledger (каждый видит только свои бюджеты и транзакции; без пользователя в контексте - 401): `api.UserFromContext(ctx) (api.User{ID, Email}, bool)`, и попадает в строку лога:
+Проверенный пользователь лежит в контексте запроса, и его id обработчики данных передают в ledger (каждый видит и меняет только свои бюджеты и транзакции, кеш и лимиты у каждого свои; без пользователя в контексте - 401): `api.UserFromContext(ctx) (api.User{ID, Email}, bool)`, и попадает в строку лога:
 `GET /api/budgets 200 1.2ms user=42`. Публичны всегда `/ping` и `/swagger/*`, с `WithAuth` - ещё `/api/auth/register` и `/api/auth/login`.
 
 ## Отчёт
@@ -145,7 +156,9 @@ Email и пароль проверяет сервис Auth (email коррект
 ```
 
 Категории - объединение категорий с расходами за период и категорий с бюджетом, по имени. `budget` и `percent_of_budget` есть только у категорий с бюджетом
-(в DTO это `*float64`, поэтому 0 не пропадает); у бюджета без расходов `total` и процент равны 0; процент = `total / budget * 100`, 2 знака, перерасход - больше 100.
+(в DTO это `*float64`, поэтому 0 не пропадает); у бюджета без расходов `total` и процент равны 0. Лимит бюджета - на календарный месяц (UTC), поэтому `budget` в отчёте -
+лимит, умноженный на число календарных месяцев, которые задевает интервал: отчёт за один месяц показывает ровно лимит, за квартал - лимит x 3.
+Процент = `total / budget * 100`, 2 знака, перерасход - больше 100. Превышение лимита при добавлении проверяется по месяцу даты транзакции: трата в октябре не блокирует ноябрь.
 Нет параметра, неверный формат даты или `from` позже `to` — 400; время вышло или запрос отменён — 504; ошибки хранилища — 500.
 Если отчёта нет в кеше, ledger считает его конкурентно (горутина на категорию, heartbeat в логе), см. [ledger/README.md](../ledger/README.md#отчёт).
 
@@ -168,18 +181,22 @@ Email и пароль проверяет сервис Auth (email коррект
 `ledger.Service.ExportTransactionsCSV`: заголовок `id,date,category,amount,description`, строки в порядке `GET /api/transactions`. Ошибки - JSON, как везде (500, 504).
 
 `POST /api/transactions/import?workers=N` - тело CSV-файл до 1 MiB и до 1000 строк данных; Content-Type не проверяется (`text/csv`, `application/octet-stream` или без него).
-Формат: первая строка - заголовок, колонки по имени без учёта регистра и пробелов, обязательные `date`, `category`, `amount`, необязательные `description` и `id`
-(игнорируется), BOM и пустые строки допускаются (подробнее - в [ledger/README.md](../ledger/README.md#csv)). `workers` - как у bulk (по умолчанию 4, от 1 до 32).
+Формат: первая строка - заголовок, колонки по имени без учёта регистра и пробелов, обязательные дата, категория и сумма (`date`, `category`, `amount` или русские
+`дата операции`, `категория`, `сумма операции`), необязательные `description` (`назначение платежа`) и `id` (игнорируется), BOM и пустые строки допускаются.
+Принимаются и выписки банков: UTF-8 или Windows-1251, разделитель `,`, `;` или табуляция, даты `YYYY-MM-DD`, `DD.MM.YYYY`, `DD.MM.YYYY HH:MM[:SS]`, суммы с пробелами-разделителями тысяч,
+десятичной запятой и валютой в конце. Если в файле есть отрицательные суммы, это выписка: отрицательные строки - расходы, положительные (доход) отклоняются с `income row skipped`.
+Полный список правил - в [корневом README](../README.md#форматы-csv-импорта), пример - `sheets/examples/bank-statement.csv`. `workers` - как у bulk (по умолчанию 4, от 1 до 32).
 
 Ответ 200 и при частичных отказах: `{"accepted":1,"rejected":1,"errors":[{"line":3,"error":"amount must be positive"}]}`. `line` - номер строки файла (заголовок - 1,
-первая строка данных - 2), `errors` - всегда массив, отсортирован по `line`. Тексты те же, что у одиночного endpoint (`date must be in YYYY-MM-DD format`, `amount must be a number`,
+первая строка данных - 2), `errors` - всегда массив, отсортирован по `line`. Тексты те же, что у одиночного endpoint (`date must be in YYYY-MM-DD or DD.MM.YYYY format`, `amount must be a number`, `income row skipped`,
 `budget exceeded`, ...), неожиданная ошибка хранилища по строке - `internal error`. 400: пустое тело (`request body must not be empty`), больше 1 MiB (`request body too large`),
 неверный `workers`, ошибка файла от ledger (`csv file is empty`, `missing required column "amount"`, `too many rows: at most 1000 per file`, ...) - хранилище не трогается.
 504 при таймауте или отключении клиента - частичная сводка, как у bulk: `{"error":"request timeout","accepted":N,"rejected":M,"errors":[{"line":...}]}`.
 
 ## Swagger UI
 
-`GET /swagger/` - страница Swagger UI (статика `swagger-ui-dist@5` с CDN unpkg, нужен доступ браузера в интернет), `GET /swagger` перенаправляет туда (301).
+`GET /swagger/` - страница Swagger UI. Статика `swagger-ui-dist` (CSS, бандл и стартовый пресет) встроена в бинарь (`api/swaggerui`, `go:embed`) и отдаётся с `/swagger/<файл>`:
+страница работает без доступа в интернет, внешние CDN не нужны. `GET /swagger` перенаправляет на `/swagger/` (301).
 Спецификация встроена в бинарь (`gateway/api/embed.go`, `//go:embed openapi.yaml`, переменная `api.OpenAPISpec`) и отдаётся на `GET /swagger/openapi.yaml`
 (`application/yaml; charset=utf-8`). Оба маршрута публичные. Чтобы вызывать защищённые методы из UI: выполнить `POST /api/auth/login`, нажать **Authorize**
 и вставить `access_token` (без слова `Bearer`). Тест `internal/api/openapi_test.go` сверяет спецификацию с роутером: набор путей и методов, публичность и 401,
@@ -212,7 +229,7 @@ curl -X POST "http://localhost:8080/api/transactions/bulk?workers=8" -H "Authori
 # 200 {"accepted":1,"rejected":1,"errors":[{"index":1,"error":"amount must be positive"}]}
 
 # CSV: импорт файла (--data-binary сохраняет переводы строк) и экспорт в файл
-printf 'date,category,amount,description\n2026-10-02,еда,20,продукты\n2026-10-03,еда,-1,ошибка\n' > september.csv
+printf 'date,category,amount,description\n2026-10-02,еда,20,продукты\n2026-10-03,еда,0,ошибка\n' > september.csv
 curl -X POST "http://localhost:8080/api/transactions/import?workers=4" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: text/csv" --data-binary @september.csv
 # 200 {"accepted":1,"rejected":1,"errors":[{"line":3,"error":"amount must be positive"}]}
@@ -232,7 +249,7 @@ go test -race ./...
 go test ./... -coverprofile=cover.out && go tool cover -func=cover.out | tail -1
 ```
 
-Тесты gateway не требуют PostgreSQL, Redis и запущенных ledger и auth. Большинство строит роутер на `ledger.NewInMemory()` (сервис на репозиториях в памяти), поэтому каждому тесту хватает
+Тесты gateway не требуют PostgreSQL, Redis и запущенных ledger и auth. Большинство строит роутер на `ledgertest.NewInMemory()` (сервис на репозиториях в памяти), поэтому каждому тесту хватает
 своего экземпляра и глобального сброса нет. Отдельный fake-сервис (`fake_test.go`) проверяет, что ошибки сервиса превращаются в 500, 409, 400 и 504 и что
 в сервис уходит контекст запроса с дедлайном не больше 2 секунд для всех пяти эндпоинтов. `middleware_test.go` проверяет `Timeout`: дедлайн в контексте,
 504 на каждом endpoint при медленном сервисе, отмену клиентом и отсутствие утечки горутин.

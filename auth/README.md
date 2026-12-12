@@ -9,7 +9,7 @@ gRPC-сервис аутентификации `auth.v1.AuthService`: регис
 
 ## API
 
-Контракт - `api/authv1/auth.proto` (package `auth.v1`), сгенерированный код лежит в том же пакете `authv1`.
+Контракт - [proto/auth/v1/auth.proto](../proto/auth/v1/auth.proto) в корне репозитория (package `auth.v1`), сгенерированный код лежит в пакете `api/authv1`.
 
 | Метод           | Запрос                | Ответ                                                  | Ошибки |
 |-----------------|-----------------------|--------------------------------------------------------|--------|
@@ -67,7 +67,10 @@ claims, err := token.Verify([]byte(os.Getenv("JWT_SECRET")), raw, time.Now())
 | `JWT_SECRET`     | —            | **обязателен**, не короче 32 байт; тот же секрет у gateway     |
 | `JWT_TTL`        | `24h`        | время жизни токена, длительность Go (`90m`, `12h`)             |
 
-Без `JWT_SECRET` или с секретом короче 32 байт сервис не стартует и пишет причину. Пароль из DSN в логе маскируется, секрет не выводится.
+Без `JWT_SECRET` или с секретом короче 32 байт сервис не стартует и пишет причину. Заглушка из `.env.example` (`change-me-to-a-random-string-of-32-plus-bytes`)
+принимается, чтобы `cp .env.example .env && docker compose up` работал сразу, но в лог пишется заметное предупреждение `WARNING: JWT_SECRET is the placeholder`;
+`make env` подставляет случайный секрет. Пароль из DSN в логе маскируется, секрет не выводится. В compose `DATABASE_URL` собирается из `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` файла `.env`.
+Сервер принимает keepalive-пинги клиентов не чаще раза в 5 секунд (так gateway быстро замечает остановленный auth: запросы получают 503).
 
 ## Миграции
 
@@ -128,17 +131,15 @@ grpcurl -plaintext localhost:50052 list
 
 ## Генерация кода из proto
 
-Сгенерированные `auth.pb.go` и `auth_grpc.pb.go` закоммичены. Пересборка (нужны `protoc`, `protoc-gen-go`, `protoc-gen-go-grpc` в `PATH`):
+Сгенерированные `auth.pb.go` и `auth_grpc.pb.go` закоммичены. Пересборка из корня репозитория (локальный `protoc` не нужен):
 
 ```sh
-go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-cd auth
-go generate ./api/authv1
-# то же самое, что
-# cd api/authv1 && protoc --proto_path=. --go_out=. --go_opt=paths=source_relative \
-#     --go-grpc_out=. --go-grpc_opt=paths=source_relative auth.proto
+make proto            # то же: bash scripts/gen-proto.sh
 ```
+
+Скрипт запускает контейнер `golang:1.26`, ставит в нём `protoc` 3.21.12 и плагины `protoc-gen-go` v1.36.12, `protoc-gen-go-grpc` v1.6.2 и генерирует код
+для ledger и auth (`protoc -I proto --go_out=auth --go_opt=module=github.com/AndreyQuantum/golang-study-ms/auth ... proto/auth/v1/auth.proto`).
+С `protoc` и плагинами тех же версий в `PATH` - `GEN_PROTO_LOCAL=1 bash scripts/gen-proto.sh`.
 
 ## Слои и зависимости
 
