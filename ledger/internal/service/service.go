@@ -72,7 +72,8 @@ func (s *service) ListBudgets(ctx context.Context, userID int64) ([]domain.Budge
 	return s.repos.Budgets.List(ctx, userID)
 }
 
-// AddTransaction проверяет правило "сумма по категории за календарный месяц (UTC) даты транзакции + новая сумма <= лимит" и сохраняет расход.
+// AddTransaction проверяет правило "сумма по категории за календарный месяц (UTC) даты транзакции + новая сумма
+// <= лимит" и сохраняет расход.
 // Проверка и вставка идут в одной транзакции под блокировкой бюджета категории, поэтому параллельные
 // запросы не могут вместе превысить лимит. Запись расхода - последняя операция внутри транзакции.
 func (s *service) AddTransaction(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {

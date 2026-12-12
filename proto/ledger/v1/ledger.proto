@@ -96,7 +96,7 @@ message GetReportSummaryRequest {
 message CategoryTotal {
   string category = 1;
   double total = 2;
-  // Только у категорий с бюджетом.
+  // Только у категорий с бюджетом. Месячный лимит x число календарных месяцев, которые задевает интервал отчёта.
   optional double budget = 3;
   optional double percent_of_budget = 4;
 }

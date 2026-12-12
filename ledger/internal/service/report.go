@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -51,8 +52,9 @@ func WithMaxWorkers(n int) Option {
 // GetReportSummary считает отчёт по категориям за интервал: сначала список категорий с расходами и список бюджетов,
 // затем по одной горутине на категорию с расходами (сумма за период), результаты сводятся после sync.WaitGroup.
 // Категории отчёта - объединение категорий с расходами и категорий с бюджетом, по имени по возрастанию (порядок байт,
-// одинаковый для memory и pg). Лимит бюджета - на календарный месяц, поэтому Budget в отчёте = лимит x число месяцев интервала (за один месяц - ровно лимит). У категории с бюджетом заполнены Budget и PercentOfBudget (Total/Budget*100, 2 знака),
-// у категории с бюджетом без расходов Total и процент равны 0. Total отчёта - сумма расходов за период.
+// одинаковый для memory и pg). Лимит бюджета - на календарный месяц, поэтому Budget в отчёте = лимит x число
+// месяцев интервала (за один месяц - ровно лимит). У категории с бюджетом заполнены Budget и PercentOfBudget
+// (Total/Budget*100, 2 знака), у категории с бюджетом без расходов Total и процент равны 0. Total отчёта - сумма расходов за период.
 //
 // Каждая горутина пишет только в свой слот sums, общего map нет. Первая ошибка отменяет остальных,
 // отмена ctx прерывает расчёт; в обоих случаях метод возвращает ошибку, в которой работает errors.Is
@@ -148,7 +150,7 @@ func buildReport(from, to string, cats []string, sums []domain.Money, budgets []
 	}
 	limits := make(map[string]domain.Money, len(budgets))
 	for _, b := range budgets {
-		limits[b.Category] = domain.MoneyFromFloat(b.Limit) * domain.Money(months)
+		limits[b.Category] = limitForMonths(domain.MoneyFromFloat(b.Limit), months)
 		if _, ok := spent[b.Category]; !ok {
 			spent[b.Category] = 0
 		}
@@ -170,6 +172,15 @@ func buildReport(from, to string, cats []string, sums []domain.Money, budgets []
 		report.Categories = append(report.Categories, ct)
 	}
 	return report
+}
+
+// limitForMonths возвращает месячный лимит x months; при переполнении int64 (очень длинный интервал и большой
+// лимит) возвращает math.MaxInt64, чтобы бюджет не стал отрицательным.
+func limitForMonths(limit domain.Money, months int) domain.Money {
+	if months > 0 && limit > math.MaxInt64/domain.Money(months) {
+		return math.MaxInt64
+	}
+	return limit * domain.Money(months)
 }
 
 // startHeartbeat запускает горутину, которая раз в s.heartbeat пишет в лог, что расчёт идёт.

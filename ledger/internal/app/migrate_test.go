@@ -88,11 +88,11 @@ func TestMigrateFreshDatabase(t *testing.T) {
 func assertSchemaWorks(t *testing.T, pool *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := pool.ExecContext(ctx, `INSERT INTO budgets (category, limit_amount) VALUES ('food', 10)`)
+	_, err := pool.ExecContext(ctx, `INSERT INTO budgets (user_id, category, limit_amount) VALUES (1, 'food', 10)`)
 	require.NoError(t, err)
-	_, err = pool.ExecContext(ctx, `INSERT INTO expenses (amount, category, date) VALUES (1, 'food', '2026-10-01')`)
+	_, err = pool.ExecContext(ctx, `INSERT INTO expenses (user_id, amount, category, date) VALUES (1, 1, 'food', '2026-10-01')`)
 	require.NoError(t, err)
-	_, err = pool.ExecContext(ctx, `INSERT INTO budgets (category, limit_amount) VALUES ('bad', 0)`)
+	_, err = pool.ExecContext(ctx, `INSERT INTO budgets (user_id, category, limit_amount) VALUES (1, 'bad', 0)`)
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "check"), "CHECK limit_amount > 0 из миграции на месте: %v", err)
 }

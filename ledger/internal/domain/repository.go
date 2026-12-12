@@ -29,7 +29,8 @@ type ExpenseRepository interface {
 	Add(ctx context.Context, userID int64, t Transaction) (Transaction, error)
 	// List возвращает расходы пользователя, не nil. Порядок определяет реализация.
 	List(ctx context.Context, userID int64) ([]Transaction, error)
-	// SumByCategory возвращает сумму расходов пользователя по категории, 0 если расходов нет.
+	// SumByCategory возвращает сумму расходов пользователя по категории, 0 если расходов нет. Сервис им больше
+	// не пользуется (считает за месяц/интервал через SumByCategoryBetween), метод остаётся контрактом и эталоном в тестах.
 	SumByCategory(ctx context.Context, userID int64, category string) (Money, error)
 	// TotalsByCategory возвращает суммы пользователя по категориям за интервал дат (включительно, дни UTC)
 	// по category по возрастанию, не nil. Отчёт сервиса им больше не пользуется (он считает через

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/pprof"
 	"strings"
@@ -584,4 +585,24 @@ func TestReportBudgetsCanceledContext(t *testing.T) {
 	_, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Equal(t, 1, lg.count("report: heartbeat stopped"))
+}
+
+func TestLimitForMonthsSaturatesOnOverflow(t *testing.T) {
+	assert.Equal(t, domain.Money(3000), limitForMonths(1000, 3))
+	assert.Equal(t, domain.Money(1000), limitForMonths(1000, 1))
+	assert.Equal(t, domain.Money(math.MaxInt64), limitForMonths(domain.MoneyFromFloat(domain.MaxMoney), 119988))
+}
+
+func TestReportHugeIntervalBudgetStaysPositive(t *testing.T) {
+	st := memory.New()
+	svc := New(st.Repos(), st)
+	ctx := context.Background()
+	require.NoError(t, svc.SetBudget(ctx, 1, domain.Budget{Category: "food", Limit: domain.MaxMoney}))
+	r, err := svc.GetReportSummary(ctx, 1,
+		time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC), time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC))
+	require.NoError(t, err)
+	require.Len(t, r.Categories, 1)
+	require.NotNil(t, r.Categories[0].Budget)
+	assert.Greater(t, *r.Categories[0].Budget, domain.MaxMoney)
+	assert.GreaterOrEqual(t, *r.Categories[0].PercentOfBudget, 0.0)
 }

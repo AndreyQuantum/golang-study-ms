@@ -1,8 +1,8 @@
 package domain
 
 // CategoryTotal - сумма расходов категории за период. Budget и PercentOfBudget заданы только у категорий с бюджетом
-// (указатели, чтобы процент 0 не пропадал из JSON): Budget - лимит категории, PercentOfBudget - Total/Budget*100,
-// округлённый до 2 знаков.
+// (указатели, чтобы процент 0 не пропадал из JSON): Budget - месячный лимит категории x число календарных
+// месяцев интервала отчёта, PercentOfBudget - Total/Budget*100, округлённый до 2 знаков.
 type CategoryTotal struct {
 	Category        string   `json:"category"`
 	Total           float64  `json:"total"`

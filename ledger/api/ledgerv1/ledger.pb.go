@@ -639,7 +639,7 @@ type CategoryTotal struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Category string                 `protobuf:"bytes,1,opt,name=category,proto3" json:"category,omitempty"`
 	Total    float64                `protobuf:"fixed64,2,opt,name=total,proto3" json:"total,omitempty"`
-	// Только у категорий с бюджетом.
+	// Только у категорий с бюджетом. Месячный лимит x число календарных месяцев, которые задевает интервал отчёта.
 	Budget          *float64 `protobuf:"fixed64,3,opt,name=budget,proto3,oneof" json:"budget,omitempty"`
 	PercentOfBudget *float64 `protobuf:"fixed64,4,opt,name=percent_of_budget,json=percentOfBudget,proto3,oneof" json:"percent_of_budget,omitempty"`
 	unknownFields   protoimpl.UnknownFields
