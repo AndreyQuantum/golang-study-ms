@@ -236,7 +236,7 @@ var scenarios = []struct {
 				"2025-09-10,еда,10,обед,x\n" +
 				"\n" +
 				"2025-09-10,еда,1,перекус,x\n" +
-				"10.09.2025,такси,5,,x\n" +
+				"2025/09/10,такси,5,,x\n" +
 				"2025-09-11,такси,abc,,x\n" +
 				"2025-09-12,такси,7,\"вокзал, ночью\",x\n"
 			s, err := svc.ImportTransactionsCSV(bg, testUser, []byte(data), 1)
@@ -247,7 +247,7 @@ var scenarios = []struct {
 		want: []any{
 			summaryOutcome{Accepted: 2, Rejected: 3, Err: outcome{Kind: "ok"}, Errors: []itemOutcome{
 				{4, outcome{Kind: "budget_exceeded"}},
-				{5, outcome{"validation", "date", "date must be in YYYY-MM-DD format"}},
+				{5, outcome{"validation", "date", "date must be in YYYY-MM-DD or DD.MM.YYYY format"}},
 				{6, outcome{"validation", "amount", "amount must be a number"}},
 			}},
 			"id,date,category,amount,description\n1,2025-09-10,еда,10,обед\n2,2025-09-12,такси,7,\"вокзал, ночью\"\n",

@@ -215,7 +215,7 @@ func TestServiceCSV(t *testing.T) {
 	svc := ledgertest.NewInMemory()
 	require.NoError(t, svc.SetBudget(ctx, testUser, ledger.Budget{Category: "еда", Limit: 15}))
 
-	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n01.10.2026,такси,1,\n"
+	data := "\xEF\xBB\xBFDate,Category,Amount,Description\n2026-10-01,еда,10,ланч\n2026-10-01,еда,10,\n2026/10/01,такси,1,\n"
 	summary, err := svc.ImportTransactionsCSV(ctx, testUser, []byte(data), 1) // один воркер: порядок строк детерминирован, иначе бюджет "съест" случайная строка
 	require.NoError(t, err)
 	assert.Equal(t, 1, summary.Accepted)
@@ -224,7 +224,7 @@ func TestServiceCSV(t *testing.T) {
 	assert.Equal(t, 3, summary.Errors[0].Index)
 	assert.True(t, errors.Is(summary.Errors[0], ledger.ErrBudgetExceeded))
 	assert.Equal(t, 4, summary.Errors[1].Index)
-	assert.EqualError(t, summary.Errors[1].Err, "date must be in YYYY-MM-DD format")
+	assert.EqualError(t, summary.Errors[1].Err, "date must be in YYYY-MM-DD or DD.MM.YYYY format")
 
 	out, err := svc.ExportTransactionsCSV(ctx, testUser)
 	require.NoError(t, err)
