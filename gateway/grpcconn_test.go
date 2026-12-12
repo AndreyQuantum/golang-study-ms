@@ -118,7 +118,66 @@ func TestLargeResponseWithinLimit(t *testing.T) {
 func TestResponseOverLimitIsReadable(t *testing.T) {
 	rec := exportCSV(t, startBigLedger(t, maxRecvMsgSize+1024))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
-	assert.JSONEq(t, `{"error":"ledger response too large"}`, rec.Body.String())
+	assert.JSONEq(t, `{"error":"ledger message too large"}`, rec.Body.String())
+}
+
+// silentListener принимает TCP-соединения и ничего не отвечает (не говорит по HTTP/2): ledger "завис".
+func silentListener(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var conns []net.Conn
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		<-done
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	return lis.Addr().String()
+}
+
+// Ledger принимает TCP, но не отвечает: первый запрос получает 503 быстрее REQUEST_TIMEOUT (MinConnectTimeout),
+// следующие и /ready - сразу. Без WithConnectParams первый запрос висел бы 20 секунд и закончился 504.
+func TestSilentLedgerFastUnavailable(t *testing.T) {
+	cfg := config{HTTPAddr: ":0", LedgerAddr: silentListener(t), AuthAddr: closedAddr(t), JWTSecret: []byte(secret), RequestTimeout: 5 * time.Second}
+	h, closeFn, err := newHandler(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closeFn() })
+
+	get := func(path string) (*httptest.ResponseRecorder, time.Duration) {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", bearer(t))
+		rec := httptest.NewRecorder()
+		start := time.Now()
+		h.ServeHTTP(rec, req)
+		return rec, time.Since(start)
+	}
+
+	rec, d := get("/api/budgets")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"error":"ledger service unavailable"}`, rec.Body.String())
+	assert.Less(t, d, 3*time.Second)
+
+	rec, d = get("/api/budgets")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Less(t, d, 100*time.Millisecond)
+
+	rec, d = get("/ready")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.JSONEq(t, `{"error":"ledger not ready"}`, rec.Body.String())
+	assert.Less(t, d, 100*time.Millisecond)
 }
 
 func TestDialOptionsSet(t *testing.T) {

@@ -302,7 +302,7 @@ func TestLedgerMessageTooLargeMapsToInternalWithText(t *testing.T) {
 				captureLog(t)
 				rec := do(t, &fakeService{err: cause}, ep.method, ep.path, ep.body)
 				requireJSON(t, rec, http.StatusInternalServerError)
-				assert.JSONEq(t, `{"error":"ledger response too large"}`, rec.Body.String())
+				assert.JSONEq(t, `{"error":"ledger message too large"}`, rec.Body.String())
 			})
 		}
 	}

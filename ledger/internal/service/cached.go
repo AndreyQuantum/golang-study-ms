@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"strconv"
 	"time"
@@ -63,8 +66,11 @@ func (s *cached) SetBudget(ctx context.Context, userID int64, b domain.Budget) e
 	if err := s.Service.SetBudget(ctx, userID, b); err != nil {
 		return err
 	}
-	s.invalidateBudgets(ctx, userID)
-	s.invalidateReports(ctx, userID) // у отчёта меняются бюджет и процент
+	// один общий срок на оба сброса: зависший Redis задерживает ответ не дольше invalidateTimeout
+	ictx, cancel := invalidateContext(ctx)
+	defer cancel()
+	s.invalidateBudgets(ictx, userID)
+	s.invalidateReports(ictx, userID) // у отчёта меняются бюджет и процент
 	return nil
 }
 
@@ -73,7 +79,7 @@ func (s *cached) AddTransaction(ctx context.Context, userID int64, tx domain.Tra
 	if err != nil {
 		return domain.Transaction{}, err
 	}
-	s.invalidateReports(ctx, userID)
+	s.invalidateReportsBounded(ctx, userID)
 	return saved, nil
 }
 
@@ -82,7 +88,7 @@ func (s *cached) AddTransaction(ctx context.Context, userID int64, tx domain.Tra
 func (s *cached) ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
 	summary, err := s.Service.ImportTransactions(ctx, userID, txs, workers)
 	if summary.Accepted > 0 {
-		s.invalidateReports(ctx, userID)
+		s.invalidateReportsBounded(ctx, userID)
 	}
 	return summary, err
 }
@@ -91,7 +97,7 @@ func (s *cached) ImportTransactions(ctx context.Context, userID int64, txs []dom
 func (s *cached) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error) {
 	summary, err := s.Service.ImportTransactionsCSV(ctx, userID, data, workers)
 	if summary.Accepted > 0 {
-		s.invalidateReports(ctx, userID)
+		s.invalidateReportsBounded(ctx, userID)
 	}
 	return summary, err
 }
@@ -101,21 +107,29 @@ func (s *cached) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byt
 	return s.Service.ExportTransactionsCSV(ctx, userID)
 }
 
-// invalidateBudgets удаляет кешированный список бюджетов; ограничен invalidateTimeout, ошибка только логируется.
+// invalidateContext - контекст сброса кеша: значения ctx сохраняются, отмена запроса не действует, срок invalidateTimeout.
+func invalidateContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), invalidateTimeout)
+}
+
+// invalidateBudgets удаляет кешированный список бюджетов; ctx получен из invalidateContext, ошибка только логируется.
 func (s *cached) invalidateBudgets(ctx context.Context, userID int64) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), invalidateTimeout)
-	defer cancel()
 	if err := s.cache.Delete(ctx, budgetsKey(userID)); err != nil {
 		log.Printf("cache invalidate %s: %v", budgetsKey(userID), err)
 	}
 }
 
+// invalidateReportsBounded сбрасывает отчёты пользователя со своим сроком invalidateTimeout.
+func (s *cached) invalidateReportsBounded(ctx context.Context, userID int64) {
+	ictx, cancel := invalidateContext(ctx)
+	defer cancel()
+	s.invalidateReports(ictx, userID)
+}
+
 // invalidateReports удаляет все кешированные отчёты. Данные уже записаны, поэтому сброс идёт и после отмены ctx
-// запроса: контекст без отмены (значения сохраняются) с собственным таймаутом. Ошибка только логируется:
+// запроса (ctx приходит из invalidateContext). Ошибка только логируется:
 // в худшем случае отчёт отстаёт до истечения TTL.
 func (s *cached) invalidateReports(ctx context.Context, userID int64) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), invalidateTimeout)
-	defer cancel()
 	prefix := userReportPrefix(userID)
 	if err := s.cache.DeleteByPrefix(ctx, prefix); err != nil {
 		log.Printf("cache invalidate %s*: %v", prefix, err)
@@ -175,6 +189,10 @@ func (s *cached) lookup(ctx context.Context, key string, dst any) (ok, healthy b
 	defer cancel()
 	ok, err := s.cache.GetJSON(ctx, key, dst)
 	switch {
+	case isDecodeError(err):
+		// испорченное или несовместимое значение - промах: кеш жив, результат из базы перезапишет ключ
+		log.Printf("cache decode error for %s, treating as miss: %v", key, err)
+		return false, true
 	case err != nil:
 		log.Printf("cache error for %s, falling back to database: %v", key, err)
 		return false, false
@@ -185,6 +203,13 @@ func (s *cached) lookup(ctx context.Context, key string, dst any) (ok, healthy b
 		log.Printf("cache miss %s", key)
 		return false, true
 	}
+}
+
+// isDecodeError - ошибка разбора JSON из кеша (а не сети или таймаута).
+func isDecodeError(err error) bool {
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	return errors.As(err, &syn) || errors.As(err, &typ) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (s *cached) store(ctx context.Context, key string, v any) {

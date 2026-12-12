@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/cache"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
 
@@ -247,7 +249,7 @@ func TestCachedInvalidationDoesNotBlockWrite(t *testing.T) {
 
 	start = time.Now()
 	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
-	assert.Less(t, time.Since(start), 2*invalidateTimeout+500*time.Millisecond)
+	assert.Less(t, time.Since(start), invalidateTimeout+500*time.Millisecond)
 }
 
 // hangingGetCache зависает на чтении и записи до отмены ctx и считает обращения.
@@ -287,4 +289,41 @@ func TestCachedReportFastWhenCacheHangs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Less(t, time.Since(start), cacheOpTimeout+500*time.Millisecond)
 	assert.Zero(t, hc.sets)
+}
+
+// Настоящий кеш на закрытом miniredis (без БД): запись и отчёт проходят успешно и быстро, а не ждут Redis.
+func TestCachedWithDeadRedisIsFast(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := cache.New(cache.Config{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+	mr.Close()
+	svc := NewCached(newSpy().service(), c)
+	ctx := context.Background()
+
+	start := time.Now()
+	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)})
+	require.NoError(t, err)
+	_, err = svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// Испорченное значение в кеше - промах: результат берётся из базы и перезаписывает ключ.
+func TestCachedCorruptValueIsOverwritten(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := cache.New(cache.Config{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+	svc := NewCached(newSpy().service(), c)
+	ctx := context.Background()
+	from, to := day(10, 1), day(10, 31)
+	key := reportKey(testUser, from, to)
+
+	require.NoError(t, mr.Set(key, "{not json"))
+	_, err := svc.GetReportSummary(ctx, testUser, from, to)
+	require.NoError(t, err)
+
+	var got domain.ReportSummary
+	ok, err := c.GetJSON(ctx, key, &got)
+	require.NoError(t, err, "ключ должен быть перезаписан корректным JSON")
+	assert.True(t, ok)
 }

@@ -745,7 +745,7 @@ components:
             error: budget exceeded
     InternalError:
       description: |
-        Внутренняя ошибка. Если ответ ledger не поместился в лимит сообщения gRPC (64 MiB), текст ошибки - `ledger response too large`.
+        Внутренняя ошибка. Если ответ ledger не поместился в лимит сообщения gRPC (64 MiB), текст ошибки - `ledger message too large`.
       content:
         application/json:
           schema:
