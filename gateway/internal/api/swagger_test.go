@@ -34,10 +34,10 @@ func TestSwaggerRoutes(t *testing.T) {
 
 	t.Run("static", func(t *testing.T) {
 		for name, wantType := range map[string]string{
-			"swagger-ui.css":                  "text/css",
-			"swagger-ui-bundle.js":            "text/javascript",
+			"swagger-ui.css":                   "text/css",
+			"swagger-ui-bundle.js":             "text/javascript",
 			"swagger-ui-bundle.js.LICENSE.txt": "text/plain",
-			"favicon-32x32.png":               "image/png",
+			"favicon-32x32.png":                "image/png",
 		} {
 			rec := do(t, &fakeService{}, http.MethodGet, "/swagger/"+name, "")
 			require.Equal(t, http.StatusOK, rec.Code, name)
