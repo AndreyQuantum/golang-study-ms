@@ -45,15 +45,15 @@ func CheckValid(v Validatable) error {
 }
 
 // LoadBudgets читает из r JSON-массив бюджетов ([{"category": "food", "limit": 5000}, ...]) и сохраняет каждый
-// через svc.SetBudget. Ридер читают потоком (для файла его оборачивают в bufio.Reader). Если JSON не разбирается
+// для пользователя userID через svc.SetBudget. Ридер читают потоком (для файла его оборачивают в bufio.Reader). Если JSON не разбирается
 // или бюджет невалиден, ничего не сохраняется. Ошибка SetBudget прерывает загрузку: уже сохранённые бюджеты остаются.
-func LoadBudgets(ctx context.Context, svc Service, r io.Reader) error {
+func LoadBudgets(ctx context.Context, svc Service, userID int64, r io.Reader) error {
 	budgets, err := domain.ParseBudgets(r)
 	if err != nil {
 		return fmt.Errorf("load budgets: %w", err)
 	}
 	for _, b := range budgets {
-		if err := svc.SetBudget(ctx, b); err != nil {
+		if err := svc.SetBudget(ctx, userID, b); err != nil {
 			return fmt.Errorf("load budgets: set budget %q: %w", b.Category, err)
 		}
 	}

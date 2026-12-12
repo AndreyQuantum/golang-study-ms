@@ -10,8 +10,8 @@ import (
 )
 
 // ExportTransactionsCSV отдаёт все транзакции в CSV (domain.FormatTransactionsCSV) в порядке ListTransactions.
-func (s *service) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
-	txs, err := s.ListTransactions(ctx)
+func (s *service) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error) {
+	txs, err := s.ListTransactions(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("export csv: %w", err)
 	}
@@ -27,8 +27,11 @@ func (s *service) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
 // переводятся обратно в номера строк файла. В итоговой сводке ImportError.Index - номер строки файла, Errors отсортированы
 // по нему, Rejected == len(Errors). При отмене ctx - частичная сводка (ошибки разбора в ней есть) и ошибка, оборачивающая
 // ctx.Err(), как у ImportTransactions.
-func (s *service) ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (domain.ImportSummary, error) {
+func (s *service) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error) {
 	empty := domain.ImportSummary{Errors: []domain.ImportError{}}
+	if err := domain.ValidateUserID(userID); err != nil {
+		return empty, err
+	}
 	if err := validateWorkers(workers); err != nil {
 		return empty, err
 	}
@@ -41,7 +44,7 @@ func (s *service) ImportTransactionsCSV(ctx context.Context, data []byte, worker
 	for i, r := range rows {
 		txs[i] = r.Tx
 	}
-	pooled, importErr := s.ImportTransactions(ctx, txs, workers)
+	pooled, importErr := s.ImportTransactions(ctx, userID, txs, workers)
 
 	errs := make([]domain.ImportError, 0, len(parseErrs)+len(pooled.Errors))
 	errs = append(errs, parseErrs...)

@@ -96,12 +96,12 @@ func TestBudgets(t *testing.T) {
 	client, _ := startServer(t, newMemoryService())
 	ctx := context.Background()
 
-	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "еда", Limit: 500}})
+	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "еда", Limit: 500}})
 	require.NoError(t, err)
-	_, err = client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "кино", Limit: 100}})
+	_, err = client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "кино", Limit: 100}})
 	require.NoError(t, err)
 
-	got, err := client.ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{})
+	got, err := client.ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{UserId: testUser})
 	require.NoError(t, err)
 	require.Len(t, got.GetBudgets(), 2)
 	assert.Equal(t, "еда", got.GetBudgets()[0].GetCategory())
@@ -113,9 +113,9 @@ func TestBudgets(t *testing.T) {
 		msg   string
 		field string
 	}{
-		{"zero limit", &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "еда"}}, "limit must be positive", "limit"},
-		{"empty category", &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Limit: 1}}, "category must not be empty", "category"},
-		{"no budget", &ledgerv1.SetBudgetRequest{}, "limit must be positive", "limit"},
+		{"zero limit", &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "еда"}}, "limit must be positive", "limit"},
+		{"empty category", &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Limit: 1}}, "category must not be empty", "category"},
+		{"no budget", &ledgerv1.SetBudgetRequest{UserId: testUser}, "limit must be positive", "limit"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,10 +128,10 @@ func TestBudgets(t *testing.T) {
 func TestTransactions(t *testing.T) {
 	client, _ := startServer(t, newMemoryService())
 	ctx := context.Background()
-	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "еда", Limit: 500}})
+	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "еда", Limit: 500}})
 	require.NoError(t, err)
 
-	added, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{Transaction: &ledgerv1.Transaction{
+	added, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{UserId: testUser, Transaction: &ledgerv1.Transaction{
 		Amount: 450, Category: "еда", Description: "ланч", Date: "2025-09-10"}})
 	require.NoError(t, err)
 	assert.Positive(t, added.GetTransaction().GetId())
@@ -153,12 +153,12 @@ func TestTransactions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{Transaction: tt.tx})
+			_, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{UserId: testUser, Transaction: tt.tx})
 			requireStatus(t, err, tt.code, tt.msg, tt.field)
 		})
 	}
 
-	list, err := client.ListTransactions(ctx, &ledgerv1.ListTransactionsRequest{})
+	list, err := client.ListTransactions(ctx, &ledgerv1.ListTransactionsRequest{UserId: testUser})
 	require.NoError(t, err)
 	require.Len(t, list.GetTransactions(), 1, "отклонённые транзакции не сохраняются")
 	assert.Equal(t, added.GetTransaction().String(), list.GetTransactions()[0].String())
@@ -168,7 +168,7 @@ func TestReportSummary(t *testing.T) {
 	client, _ := startServer(t, newMemoryService())
 	ctx := context.Background()
 	for _, b := range []*ledgerv1.Budget{{Category: "еда", Limit: 500}, {Category: "кино", Limit: 100}} {
-		_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: b})
+		_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: b})
 		require.NoError(t, err)
 	}
 	for _, tx := range []*ledgerv1.Transaction{
@@ -176,11 +176,11 @@ func TestReportSummary(t *testing.T) {
 		{Amount: 10, Category: "такси", Date: "2025-09-12"},
 		{Amount: 5, Category: "такси", Date: "2025-10-01"},
 	} {
-		_, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{Transaction: tx})
+		_, err := client.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{UserId: testUser, Transaction: tx})
 		require.NoError(t, err)
 	}
 
-	got, err := client.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{From: "2025-09-01", To: "2025-09-30"})
+	got, err := client.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{UserId: testUser, From: "2025-09-01", To: "2025-09-30"})
 	require.NoError(t, err)
 	assert.Equal(t, "2025-09-01", got.GetFrom())
 	assert.Equal(t, "2025-09-30", got.GetTo())
@@ -214,7 +214,7 @@ func TestReportSummary(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := client.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{From: tt.from, To: tt.to})
+			_, err := client.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{UserId: testUser, From: tt.from, To: tt.to})
 			requireStatus(t, err, codes.InvalidArgument, tt.msg, tt.field)
 		})
 	}
@@ -223,10 +223,10 @@ func TestReportSummary(t *testing.T) {
 func TestImportTransactions(t *testing.T) {
 	client, _ := startServer(t, newMemoryService())
 	ctx := context.Background()
-	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "еда", Limit: 10}})
+	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "еда", Limit: 10}})
 	require.NoError(t, err)
 
-	resp, err := client.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{Workers: 1, Transactions: []*ledgerv1.Transaction{
+	resp, err := client.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{UserId: testUser, Workers: 1, Transactions: []*ledgerv1.Transaction{
 		{Amount: 10, Category: "еда", Date: "2025-09-10"},
 		{Amount: 1, Category: "еда", Date: "2025-09-10"},    // превышение бюджета
 		{Amount: -1, Category: "такси", Date: "2025-09-10"}, // валидация
@@ -255,9 +255,9 @@ func TestImportTransactions(t *testing.T) {
 		msg   string
 		field string
 	}{
-		{"zero workers", &ledgerv1.ImportTransactionsRequest{Workers: 0}, "workers must be an integer between 1 and 32", "workers"},
-		{"too many workers", &ledgerv1.ImportTransactionsRequest{Workers: 33}, "workers must be an integer between 1 and 32", "workers"},
-		{"too many items", &ledgerv1.ImportTransactionsRequest{Workers: 1, Transactions: manyTransactions(domain.MaxImportItems + 1)},
+		{"zero workers", &ledgerv1.ImportTransactionsRequest{UserId: testUser, Workers: 0}, "workers must be an integer between 1 and 32", "workers"},
+		{"too many workers", &ledgerv1.ImportTransactionsRequest{UserId: testUser, Workers: 33}, "workers must be an integer between 1 and 32", "workers"},
+		{"too many items", &ledgerv1.ImportTransactionsRequest{UserId: testUser, Workers: 1, Transactions: manyTransactions(domain.MaxImportItems + 1)},
 			"too many transactions: at most 1000 per request", "transactions"},
 	}
 	for _, tt := range tests {
@@ -271,7 +271,7 @@ func TestImportTransactions(t *testing.T) {
 func TestCSV(t *testing.T) {
 	client, _ := startServer(t, newMemoryService())
 	ctx := context.Background()
-	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "еда", Limit: 10}})
+	_, err := client.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "еда", Limit: 10}})
 	require.NoError(t, err)
 
 	data := "date,category,amount,description\n" +
@@ -280,7 +280,7 @@ func TestCSV(t *testing.T) {
 		"10.09.2025,такси,5,\n" +
 		"2025-09-11,такси,abc,\n" +
 		"2025-09-12,такси,7,вокзал\n"
-	resp, err := client.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{Data: []byte(data), Workers: 1}) // один воркер: порядок вставки определён
+	resp, err := client.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{UserId: testUser, Data: []byte(data), Workers: 1}) // один воркер: порядок вставки определён
 	require.NoError(t, err)
 	s := resp.GetSummary()
 	assert.Equal(t, int64(2), s.GetAccepted())
@@ -295,7 +295,7 @@ func TestCSV(t *testing.T) {
 		assert.Equal(t, want[i].String(), s.GetErrors()[i].String())
 	}
 
-	exp, err := client.ExportTransactionsCSV(ctx, &ledgerv1.ExportTransactionsCSVRequest{})
+	exp, err := client.ExportTransactionsCSV(ctx, &ledgerv1.ExportTransactionsCSVRequest{UserId: testUser})
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(exp.GetData())), "\n")
 	require.Len(t, lines, 3)
@@ -312,7 +312,7 @@ func TestCSV(t *testing.T) {
 	}
 	for _, tt := range fileErrors {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := client.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{Data: []byte(tt.data), Workers: 1})
+			_, err := client.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{UserId: testUser, Data: []byte(tt.data), Workers: 1})
 			requireStatus(t, err, codes.InvalidArgument, tt.msg, "file")
 		})
 	}
@@ -333,62 +333,64 @@ type fakeService struct {
 	importFn func(ctx context.Context) (domain.ImportSummary, error)
 }
 
-func (f *fakeService) SetBudget(context.Context, domain.Budget) error { return f.err }
-func (f *fakeService) ListBudgets(context.Context) ([]domain.Budget, error) {
+func (f *fakeService) SetBudget(context.Context, int64, domain.Budget) error { return f.err }
+func (f *fakeService) ListBudgets(context.Context, int64) ([]domain.Budget, error) {
 	return nil, f.err
 }
-func (f *fakeService) AddTransaction(context.Context, domain.Transaction) (domain.Transaction, error) {
+func (f *fakeService) AddTransaction(context.Context, int64, domain.Transaction) (domain.Transaction, error) {
 	return domain.Transaction{}, f.err
 }
-func (f *fakeService) ListTransactions(context.Context) ([]domain.Transaction, error) {
+func (f *fakeService) ListTransactions(context.Context, int64) ([]domain.Transaction, error) {
 	return nil, f.err
 }
-func (f *fakeService) GetReportSummary(context.Context, time.Time, time.Time) (domain.ReportSummary, error) {
+func (f *fakeService) GetReportSummary(context.Context, int64, time.Time, time.Time) (domain.ReportSummary, error) {
 	return domain.ReportSummary{}, f.err
 }
-func (f *fakeService) ExportTransactionsCSV(context.Context) ([]byte, error) { return nil, f.err }
-func (f *fakeService) ImportTransactions(ctx context.Context, _ []domain.Transaction, _ int) (domain.ImportSummary, error) {
+func (f *fakeService) ExportTransactionsCSV(context.Context, int64) ([]byte, error) {
+	return nil, f.err
+}
+func (f *fakeService) ImportTransactions(ctx context.Context, _ int64, _ []domain.Transaction, _ int) (domain.ImportSummary, error) {
 	if f.importFn != nil {
 		return f.importFn(ctx)
 	}
 	return domain.ImportSummary{Errors: []domain.ImportError{}}, f.err
 }
-func (f *fakeService) ImportTransactionsCSV(ctx context.Context, _ []byte, _ int) (domain.ImportSummary, error) {
-	return f.ImportTransactions(ctx, nil, 1)
+func (f *fakeService) ImportTransactionsCSV(ctx context.Context, _ int64, _ []byte, _ int) (domain.ImportSummary, error) {
+	return f.ImportTransactions(ctx, testUser, nil, 1)
 }
 
 // call вызывает каждый метод сервера с корректным запросом и возвращает ошибку.
 var calls = map[string]func(context.Context, ledgerv1.LedgerServiceClient) error{
 	"SetBudget": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: &ledgerv1.Budget{Category: "x", Limit: 1}})
+		_, err := c.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: testUser, Budget: &ledgerv1.Budget{Category: "x", Limit: 1}})
 		return err
 	},
 	"ListBudgets": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{})
+		_, err := c.ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{UserId: testUser})
 		return err
 	},
 	"AddTransaction": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{Transaction: &ledgerv1.Transaction{Amount: 1, Category: "x", Date: "2025-09-10"}})
+		_, err := c.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{UserId: testUser, Transaction: &ledgerv1.Transaction{Amount: 1, Category: "x", Date: "2025-09-10"}})
 		return err
 	},
 	"ListTransactions": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.ListTransactions(ctx, &ledgerv1.ListTransactionsRequest{})
+		_, err := c.ListTransactions(ctx, &ledgerv1.ListTransactionsRequest{UserId: testUser})
 		return err
 	},
 	"GetReportSummary": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{From: "2025-09-01", To: "2025-09-30"})
+		_, err := c.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{UserId: testUser, From: "2025-09-01", To: "2025-09-30"})
 		return err
 	},
 	"ImportTransactions": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{Workers: 1, Transactions: []*ledgerv1.Transaction{{Amount: 1, Category: "x", Date: "2025-09-10"}}})
+		_, err := c.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{UserId: testUser, Workers: 1, Transactions: []*ledgerv1.Transaction{{Amount: 1, Category: "x", Date: "2025-09-10"}}})
 		return err
 	},
 	"ExportTransactionsCSV": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.ExportTransactionsCSV(ctx, &ledgerv1.ExportTransactionsCSVRequest{})
+		_, err := c.ExportTransactionsCSV(ctx, &ledgerv1.ExportTransactionsCSVRequest{UserId: testUser})
 		return err
 	},
 	"ImportTransactionsCSV": func(ctx context.Context, c ledgerv1.LedgerServiceClient) error {
-		_, err := c.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{Workers: 1, Data: []byte("date,category,amount\n")})
+		_, err := c.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{UserId: testUser, Workers: 1, Data: []byte("date,category,amount\n")})
 		return err
 	},
 }
@@ -441,12 +443,12 @@ func blockingImport(ctx context.Context) (domain.ImportSummary, error) {
 func TestImportPartialSummaryOnSoftTimeout(t *testing.T) {
 	methods := map[string]func(ctx context.Context, c ledgerv1.LedgerServiceClient, softMs int64) (*ledgerv1.ImportSummary, error){
 		"ImportTransactions": func(ctx context.Context, c ledgerv1.LedgerServiceClient, softMs int64) (*ledgerv1.ImportSummary, error) {
-			resp, err := c.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{Workers: 1, SoftTimeoutMs: softMs,
+			resp, err := c.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{UserId: testUser, Workers: 1, SoftTimeoutMs: softMs,
 				Transactions: []*ledgerv1.Transaction{{Amount: 1, Category: "x", Date: "2025-09-10"}}})
 			return resp.GetSummary(), err
 		},
 		"ImportTransactionsCSV": func(ctx context.Context, c ledgerv1.LedgerServiceClient, softMs int64) (*ledgerv1.ImportSummary, error) {
-			resp, err := c.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{Workers: 1, SoftTimeoutMs: softMs, Data: []byte("x")})
+			resp, err := c.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{UserId: testUser, Workers: 1, SoftTimeoutMs: softMs, Data: []byte("x")})
 			return resp.GetSummary(), err
 		},
 	}
@@ -513,3 +515,6 @@ func (c clientWithSoft) ImportTransactions(ctx context.Context, in *ledgerv1.Imp
 	in.SoftTimeoutMs = c.softMs
 	return c.LedgerServiceClient.ImportTransactions(ctx, in, opts...)
 }
+
+// testUser - пользователь, от имени которого тесты вызывают сервис.
+const testUser int64 = 1

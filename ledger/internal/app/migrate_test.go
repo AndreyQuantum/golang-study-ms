@@ -18,7 +18,7 @@ import (
 )
 
 // latestVersion - номер последней встроенной миграции.
-const latestVersion = 2
+const latestVersion = 3
 
 func TestMigrateBadDatabase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -51,7 +51,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	tables, after := schemaSnapshot(t, pool)
 	assert.EqualValues(t, latestVersion, after)
 	assert.Subset(t, tables, []string{"budgets", "expenses", "goose_db_version"})
-	assert.Contains(t, buf.String(), "migrations: database is up to date (version 2)")
+	assert.Contains(t, buf.String(), "migrations: database is up to date (version 3)")
 }
 
 // TestMigrateFreshDatabase применяет миграции к новой пустой базе рядом с тестовой и удаляет её после теста.
@@ -73,7 +73,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	dsn := u.String()
 
 	require.NoError(t, Migrate(ctx, dsn))
-	assert.Contains(t, buf.String(), "migrations: applied 2, version 2")
+	assert.Contains(t, buf.String(), "migrations: applied 3, version 3")
 	require.NoError(t, Migrate(ctx, dsn), "повторный запуск ничего не делает")
 
 	fresh, err := db.Open(ctx, dsn)

@@ -14,7 +14,7 @@ import (
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
 
-const reportPrefix = "report:summary:"
+const reportPrefix = "report:summary:1:"
 
 // stubService возвращает заданные сводку и ошибку из импорта, остальное берёт у Service.
 type stubService struct {
@@ -23,11 +23,11 @@ type stubService struct {
 	err     error
 }
 
-func (s stubService) ImportTransactions(context.Context, []domain.Transaction, int) (domain.ImportSummary, error) {
+func (s stubService) ImportTransactions(context.Context, int64, []domain.Transaction, int) (domain.ImportSummary, error) {
 	return s.summary, s.err
 }
 
-func (s stubService) ImportTransactionsCSV(context.Context, []byte, int) (domain.ImportSummary, error) {
+func (s stubService) ImportTransactionsCSV(context.Context, int64, []byte, int) (domain.ImportSummary, error) {
 	return s.summary, s.err
 }
 
@@ -40,60 +40,60 @@ func TestCachedInvalidatesReports(t *testing.T) {
 		wantInvalidate bool
 	}{
 		{"add transaction", nil, func(ctx context.Context, s Service) error {
-			_, err := s.AddTransaction(ctx, okTx)
+			_, err := s.AddTransaction(ctx, testUser, okTx)
 			return err
 		}, true},
 		{"add invalid transaction", nil, func(ctx context.Context, s Service) error {
-			_, err := s.AddTransaction(ctx, domain.Transaction{Amount: -1, Category: "food", Date: day(10, 1)})
+			_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: -1, Category: "food", Date: day(10, 1)})
 			return ignoreErr(err)
 		}, false},
 		{"add over budget", &domain.Budget{Category: "food", Limit: 1}, func(ctx context.Context, s Service) error {
-			_, err := s.AddTransaction(ctx, okTx)
+			_, err := s.AddTransaction(ctx, testUser, okTx)
 			if !errors.Is(err, domain.ErrBudgetExceeded) {
 				return fmt.Errorf("want budget exceeded, got %v", err)
 			}
 			return nil
 		}, false},
 		{"import with accepted", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, []domain.Transaction{okTx, {Amount: -1}}, 2)
+			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{okTx, {Amount: -1}}, 2)
 			return err
 		}, true},
 		{"import all rejected", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, []domain.Transaction{{Amount: -1}}, 2)
+			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: -1}}, 2)
 			return err
 		}, false},
 		{"import empty", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, nil, 2)
+			_, err := s.ImportTransactions(ctx, testUser, nil, 2)
 			return err
 		}, false},
 		{"import bad workers", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, []domain.Transaction{okTx}, 0)
+			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{okTx}, 0)
 			return ignoreErr(err)
 		}, false},
 		{"csv import with accepted", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2026-10-01,food,1\nbad,food,1\n"), 2)
+			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2026-10-01,food,1\nbad,food,1\n"), 2)
 			return err
 		}, true},
 		{"csv import all rejected", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactionsCSV(ctx, []byte("date,category,amount\nbad,food,1\n"), 2)
+			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\nbad,food,1\n"), 2)
 			return err
 		}, false},
 		{"csv import bad file", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactionsCSV(ctx, []byte(""), 2)
+			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte(""), 2)
 			return ignoreErr(err)
 		}, false},
 		{"set budget", nil, func(ctx context.Context, s Service) error {
-			return s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 10})
+			return s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 10})
 		}, true},
 		{"set invalid budget", nil, func(ctx context.Context, s Service) error {
-			return ignoreErr(s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 0}))
+			return ignoreErr(s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 0}))
 		}, false},
 		{"list transactions", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ListTransactions(ctx)
+			_, err := s.ListTransactions(ctx, testUser)
 			return err
 		}, false},
 		{"export csv", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ExportTransactionsCSV(ctx)
+			_, err := s.ExportTransactionsCSV(ctx, testUser)
 			return err
 		}, false},
 	}
@@ -103,24 +103,24 @@ func TestCachedInvalidatesReports(t *testing.T) {
 			ctx := context.Background()
 			inner := newService()
 			if tt.budget != nil {
-				require.NoError(t, inner.SetBudget(ctx, *tt.budget))
+				require.NoError(t, inner.SetBudget(ctx, testUser, *tt.budget))
 			}
 			fc := newFakeCache()
 			s := NewCached(inner, fc)
 			// отчёт за интервал уже в кеше, рядом - чужой ключ
-			_, err := s.GetReportSummary(ctx, day(10, 1), day(10, 31))
+			_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 			require.NoError(t, err)
 			require.NoError(t, fc.SetJSON(ctx, "other:key", 1, time.Minute))
-			require.True(t, fc.has("report:summary:2026-10-01:2026-10-31"))
+			require.True(t, fc.has("report:summary:1:2026-10-01:2026-10-31"))
 
 			require.NoError(t, tt.op(ctx, s))
 
 			if tt.wantInvalidate {
 				assert.Equal(t, []string{reportPrefix}, fc.prefixCalls())
-				assert.False(t, fc.has("report:summary:2026-10-01:2026-10-31"), "отчёт удалён из кеша")
+				assert.False(t, fc.has("report:summary:1:2026-10-01:2026-10-31"), "отчёт удалён из кеша")
 			} else {
 				assert.Empty(t, fc.prefixCalls())
-				assert.True(t, fc.has("report:summary:2026-10-01:2026-10-31"), "отчёт остался в кеше")
+				assert.True(t, fc.has("report:summary:1:2026-10-01:2026-10-31"), "отчёт остался в кеше")
 			}
 			assert.True(t, fc.has("other:key"), "чужие ключи не трогаются")
 		})
@@ -140,32 +140,32 @@ func TestCachedReportRecalculatedAfterWrite(t *testing.T) {
 	s := NewCached(newService(), fc)
 	ctx := context.Background()
 
-	_, err := s.AddTransaction(ctx, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
+	_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
 	require.NoError(t, err)
-	first, err := s.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	first, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	require.Equal(t, 10.0, first.Total)
 
-	_, err = s.AddTransaction(ctx, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 2)})
+	_, err = s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 2)})
 	require.NoError(t, err)
-	second, err := s.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	second, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	assert.Equal(t, 15.0, second.Total, "после записи отчёт пересчитан, а не взят из кеша")
 
-	require.NoError(t, s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 30}))
-	third, err := s.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 30}))
+	third, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	require.NotNil(t, third.Categories[0].PercentOfBudget)
 	assert.Equal(t, 50.0, *third.Categories[0].PercentOfBudget)
-	assert.Equal(t, 3, strings.Count(buf.String(), "cache miss report:summary:2026-10-01:2026-10-31"))
+	assert.Equal(t, 3, strings.Count(buf.String(), "cache miss report:summary:1:2026-10-01:2026-10-31"))
 }
 
 func TestCachedSetBudgetInvalidatesBothCaches(t *testing.T) {
 	captureLog(t)
 	fc := newFakeCache()
 	s := NewCached(newService(), fc)
-	require.NoError(t, s.SetBudget(context.Background(), domain.Budget{Category: "food", Limit: 10}))
-	assert.Contains(t, fc.deleted, budgetsCacheKey)
+	require.NoError(t, s.SetBudget(context.Background(), testUser, domain.Budget{Category: "food", Limit: 10}))
+	assert.Contains(t, fc.deleted, budgetsKey(testUser))
 	assert.Equal(t, []string{reportPrefix}, fc.prefixCalls())
 }
 
@@ -183,9 +183,9 @@ func TestCachedImportInterruptedStillInvalidates(t *testing.T) {
 			var summary domain.ImportSummary
 			var err error
 			if csv {
-				summary, err = s.ImportTransactionsCSV(ctx, []byte("x"), 1)
+				summary, err = s.ImportTransactionsCSV(ctx, testUser, []byte("x"), 1)
 			} else {
-				summary, err = s.ImportTransactions(ctx, nil, 1)
+				summary, err = s.ImportTransactions(ctx, testUser, nil, 1)
 			}
 			require.ErrorIs(t, err, context.Canceled)
 			assert.Equal(t, 2, summary.Accepted, "частичная сводка проходит как есть")
@@ -200,7 +200,7 @@ func TestCachedInterruptedImportWithoutAcceptedKeepsCache(t *testing.T) {
 	fc := newFakeCache()
 	inner := stubService{Service: newService(), summary: domain.ImportSummary{Rejected: 1, Errors: []domain.ImportError{{Index: 0, Err: errBoom}}}, err: context.DeadlineExceeded}
 	s := NewCached(inner, fc)
-	_, err := s.ImportTransactions(context.Background(), nil, 1)
+	_, err := s.ImportTransactions(context.Background(), testUser, nil, 1)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Empty(t, fc.prefixCalls())
 }
@@ -212,11 +212,11 @@ func TestCachedInvalidationErrorIsOnlyLogged(t *testing.T) {
 	s := NewCached(newService(), fc)
 	ctx := context.Background()
 
-	_, err := s.AddTransaction(ctx, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)})
+	_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)})
 	require.NoError(t, err)
-	summary, err := s.ImportTransactions(ctx, []domain.Transaction{{Amount: 1, Category: "food", Date: day(10, 1)}}, 1)
+	summary, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: 1, Category: "food", Date: day(10, 1)}}, 1)
 	require.NoError(t, err)
 	assert.Equal(t, 1, summary.Accepted)
-	require.NoError(t, s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
-	assert.Equal(t, 3, strings.Count(buf.String(), "cache invalidate report:summary:*: redis down"))
+	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+	assert.Equal(t, 3, strings.Count(buf.String(), "cache invalidate report:summary:1:*: redis down"))
 }

@@ -53,27 +53,28 @@ func New(conn grpc.ClientConnInterface) ledger.Service {
 	return &client{c: ledgerv1.NewLedgerServiceClient(conn)}
 }
 
-func (c *client) SetBudget(ctx context.Context, b ledger.Budget) error {
-	if _, err := c.c.SetBudget(ctx, &ledgerv1.SetBudgetRequest{Budget: grpcconv.BudgetToProto(b)}); err != nil {
+func (c *client) SetBudget(ctx context.Context, userID int64, b ledger.Budget) error {
+	if _, err := c.c.SetBudget(ctx, &ledgerv1.SetBudgetRequest{UserId: userID, Budget: grpcconv.BudgetToProto(b)}); err != nil {
 		return fromStatus(ctx, err)
 	}
 	return nil
 }
 
-func (c *client) ListBudgets(ctx context.Context) ([]ledger.Budget, error) {
-	resp, err := c.c.ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{})
+func (c *client) ListBudgets(ctx context.Context, userID int64) ([]ledger.Budget, error) {
+	resp, err := c.c.ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{UserId: userID})
 	if err != nil {
 		return nil, fromStatus(ctx, err)
 	}
 	out := make([]ledger.Budget, len(resp.GetBudgets()))
 	for i, b := range resp.GetBudgets() {
 		out[i] = grpcconv.BudgetFromProto(b)
+		out[i].UserID = userID // как у сервиса в процессе: владелец заполнен
 	}
 	return out, nil
 }
 
-func (c *client) AddTransaction(ctx context.Context, tx ledger.Transaction) (ledger.Transaction, error) {
-	resp, err := c.c.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{Transaction: grpcconv.TransactionToProto(tx)})
+func (c *client) AddTransaction(ctx context.Context, userID int64, tx ledger.Transaction) (ledger.Transaction, error) {
+	resp, err := c.c.AddTransaction(ctx, &ledgerv1.AddTransactionRequest{UserId: userID, Transaction: grpcconv.TransactionToProto(tx)})
 	if err != nil {
 		return ledger.Transaction{}, fromStatus(ctx, err)
 	}
@@ -81,11 +82,12 @@ func (c *client) AddTransaction(ctx context.Context, tx ledger.Transaction) (led
 	if err != nil {
 		return ledger.Transaction{}, fmt.Errorf("ledger: bad transaction in response: %v", err)
 	}
+	saved.UserID = userID
 	return saved, nil
 }
 
-func (c *client) ListTransactions(ctx context.Context) ([]ledger.Transaction, error) {
-	resp, err := c.c.ListTransactions(ctx, &ledgerv1.ListTransactionsRequest{})
+func (c *client) ListTransactions(ctx context.Context, userID int64) ([]ledger.Transaction, error) {
+	resp, err := c.c.ListTransactions(ctx, &ledgerv1.ListTransactionsRequest{UserId: userID})
 	if err != nil {
 		return nil, fromStatus(ctx, err)
 	}
@@ -95,15 +97,17 @@ func (c *client) ListTransactions(ctx context.Context) ([]ledger.Transaction, er
 		if err != nil {
 			return nil, fmt.Errorf("ledger: bad transaction in response: %v", err)
 		}
+		tx.UserID = userID
 		out[i] = tx
 	}
 	return out, nil
 }
 
-func (c *client) GetReportSummary(ctx context.Context, from, to time.Time) (ledger.ReportSummary, error) {
+func (c *client) GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (ledger.ReportSummary, error) {
 	resp, err := c.c.GetReportSummary(ctx, &ledgerv1.GetReportSummaryRequest{
-		From: grpcconv.DateToString(from),
-		To:   grpcconv.DateToString(to),
+		UserId: userID,
+		From:   grpcconv.DateToString(from),
+		To:     grpcconv.DateToString(to),
 	})
 	if err != nil {
 		return ledger.ReportSummary{}, fromStatus(ctx, err)
@@ -111,12 +115,13 @@ func (c *client) GetReportSummary(ctx context.Context, from, to time.Time) (ledg
 	return grpcconv.ReportFromProto(resp), nil
 }
 
-func (c *client) ImportTransactions(ctx context.Context, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
+func (c *client) ImportTransactions(ctx context.Context, userID int64, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
 	pbs := make([]*ledgerv1.Transaction, len(txs))
 	for i, tx := range txs {
 		pbs[i] = grpcconv.TransactionToProto(tx)
 	}
 	resp, err := c.c.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{
+		UserId:        userID,
 		Transactions:  pbs,
 		Workers:       int32(min(max(workers, -1), ledger.MaxImportWorkers+1)), // вне 1..32 - всё равно отказ сервера
 		SoftTimeoutMs: softTimeoutMs(ctx),
@@ -127,16 +132,17 @@ func (c *client) ImportTransactions(ctx context.Context, txs []ledger.Transactio
 	return importResult(resp.GetSummary())
 }
 
-func (c *client) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
-	resp, err := c.c.ExportTransactionsCSV(ctx, &ledgerv1.ExportTransactionsCSVRequest{})
+func (c *client) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error) {
+	resp, err := c.c.ExportTransactionsCSV(ctx, &ledgerv1.ExportTransactionsCSVRequest{UserId: userID})
 	if err != nil {
 		return nil, fromStatus(ctx, err)
 	}
 	return resp.GetData(), nil
 }
 
-func (c *client) ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (ledger.ImportSummary, error) {
+func (c *client) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (ledger.ImportSummary, error) {
 	resp, err := c.c.ImportTransactionsCSV(ctx, &ledgerv1.ImportTransactionsCSVRequest{
+		UserId:        userID,
 		Data:          data,
 		Workers:       int32(min(max(workers, -1), ledger.MaxImportWorkers+1)),
 		SoftTimeoutMs: softTimeoutMs(ctx),

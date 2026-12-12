@@ -58,7 +58,10 @@ func WithMaxWorkers(n int) Option {
 // отмена ctx прерывает расчёт; в обоих случаях метод возвращает ошибку, в которой работает errors.Is
 // (context.Canceled, context.DeadlineExceeded). Пока идёт расчёт, раз в heartbeat пишется строка в лог;
 // горутина heartbeat гарантированно завершена к возврату из метода.
-func (s *service) GetReportSummary(parent context.Context, from, to time.Time) (domain.ReportSummary, error) {
+func (s *service) GetReportSummary(parent context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error) {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return domain.ReportSummary{}, err
+	}
 	if err := validateInterval(from, to); err != nil {
 		return domain.ReportSummary{}, err
 	}
@@ -79,11 +82,11 @@ func (s *service) GetReportSummary(parent context.Context, from, to time.Time) (
 		return domain.ReportSummary{}, fmt.Errorf("report %s..%s: %w", fromStr, toStr, err)
 	}
 
-	cats, err := s.repos.Expenses.Categories(ctx, from, to)
+	cats, err := s.repos.Expenses.Categories(ctx, userID, from, to)
 	if err != nil {
 		return abort(err)
 	}
-	budgets, err := s.repos.Budgets.List(ctx)
+	budgets, err := s.repos.Budgets.List(ctx, userID)
 	if err != nil {
 		return abort(err)
 	}
@@ -117,7 +120,7 @@ func (s *service) GetReportSummary(parent context.Context, from, to time.Time) (
 				fail(err)
 				return
 			}
-			m, err := s.repos.Expenses.SumByCategoryBetween(ctx, c, from, to)
+			m, err := s.repos.Expenses.SumByCategoryBetween(ctx, userID, c, from, to)
 			if err != nil {
 				fail(err)
 				return

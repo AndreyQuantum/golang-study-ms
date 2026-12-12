@@ -3,14 +3,15 @@ package service
 import (
 	"context"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
 
 const (
-	cacheTTL        = 30 * time.Second
-	budgetsCacheKey = "budgets:all"
+	cacheTTL           = 30 * time.Second
+	budgetsCachePrefix = "budgets:"
 	// reportKeyPrefix - общий префикс ключей отчёта; по нему кеш отчётов сбрасывается после записей.
 	reportKeyPrefix = "report:summary:"
 	// invalidateTimeout ограничивает сброс кеша, который идёт и после отмены ctx запроса.
@@ -32,96 +33,118 @@ type cached struct {
 	ttl   time.Duration
 }
 
-// NewCached кеширует отчёт (ключ на интервал) и список бюджетов на 30 секунд.
-// Сброс: SetBudget удаляет список бюджетов; успешные AddTransaction и SetBudget, а также импорт (JSON и CSV), принявший
-// хотя бы одну транзакцию, удаляют все отчёты (ключи report:summary:*). Остальные методы проксируются.
+// NewCached кеширует отчёт (ключ report:summary:<user>:<from>:<to>) и список бюджетов (ключ budgets:<user>) на 30 секунд.
+// Сброс: SetBudget удаляет список бюджетов пользователя; успешные AddTransaction и SetBudget, а также импорт (JSON и CSV),
+// принявший хотя бы одну транзакцию, удаляют все отчёты этого же пользователя (ключи report:summary:<user>:*), чужие ключи
+// не затрагиваются. Остальные методы проксируются.
 // Ошибки кеша только логируются, запрос берётся из inner.
 func NewCached(inner Service, c Cache) Service {
 	return &cached{Service: inner, cache: c, ttl: cacheTTL}
 }
 
-func reportKey(from, to time.Time) string {
-	return reportKeyPrefix + from.UTC().Format(dateLayout) + ":" + to.UTC().Format(dateLayout)
+// userReportPrefix - префикс ключей отчётов одного пользователя: report:summary:<user>:. Сброс по нему не задевает
+// чужие ключи (в том числе у user 1 и 12: двоеточие после номера отделяет префиксы).
+func userReportPrefix(userID int64) string {
+	return reportKeyPrefix + strconv.FormatInt(userID, 10) + ":"
 }
 
-func (s *cached) SetBudget(ctx context.Context, b domain.Budget) error {
-	if err := s.Service.SetBudget(ctx, b); err != nil {
+func reportKey(userID int64, from, to time.Time) string {
+	return userReportPrefix(userID) + from.UTC().Format(dateLayout) + ":" + to.UTC().Format(dateLayout)
+}
+
+func budgetsKey(userID int64) string {
+	return budgetsCachePrefix + strconv.FormatInt(userID, 10)
+}
+
+func (s *cached) SetBudget(ctx context.Context, userID int64, b domain.Budget) error {
+	if err := s.Service.SetBudget(ctx, userID, b); err != nil {
 		return err
 	}
-	if err := s.cache.Delete(ctx, budgetsCacheKey); err != nil {
-		log.Printf("cache invalidate %s: %v", budgetsCacheKey, err)
+	if err := s.cache.Delete(ctx, budgetsKey(userID)); err != nil {
+		log.Printf("cache invalidate %s: %v", budgetsKey(userID), err)
 	}
-	s.invalidateReports(ctx) // у отчёта меняются бюджет и процент
+	s.invalidateReports(ctx, userID) // у отчёта меняются бюджет и процент
 	return nil
 }
 
-func (s *cached) AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
-	saved, err := s.Service.AddTransaction(ctx, tx)
+func (s *cached) AddTransaction(ctx context.Context, userID int64, tx domain.Transaction) (domain.Transaction, error) {
+	saved, err := s.Service.AddTransaction(ctx, userID, tx)
 	if err != nil {
 		return domain.Transaction{}, err
 	}
-	s.invalidateReports(ctx)
+	s.invalidateReports(ctx, userID)
 	return saved, nil
 }
 
 // ImportTransactions сбрасывает отчёты, если принята хотя бы одна транзакция, в том числе при частичной сводке
 // с ошибкой ctx: принятые элементы уже в базе.
-func (s *cached) ImportTransactions(ctx context.Context, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
-	summary, err := s.Service.ImportTransactions(ctx, txs, workers)
+func (s *cached) ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
+	summary, err := s.Service.ImportTransactions(ctx, userID, txs, workers)
 	if summary.Accepted > 0 {
-		s.invalidateReports(ctx)
+		s.invalidateReports(ctx, userID)
 	}
 	return summary, err
 }
 
 // ImportTransactionsCSV сбрасывает отчёты так же, как ImportTransactions.
-func (s *cached) ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (domain.ImportSummary, error) {
-	summary, err := s.Service.ImportTransactionsCSV(ctx, data, workers)
+func (s *cached) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error) {
+	summary, err := s.Service.ImportTransactionsCSV(ctx, userID, data, workers)
 	if summary.Accepted > 0 {
-		s.invalidateReports(ctx)
+		s.invalidateReports(ctx, userID)
 	}
 	return summary, err
 }
 
 // ExportTransactionsCSV кеш не использует.
-func (s *cached) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
-	return s.Service.ExportTransactionsCSV(ctx)
+func (s *cached) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error) {
+	return s.Service.ExportTransactionsCSV(ctx, userID)
 }
 
 // invalidateReports удаляет все кешированные отчёты. Данные уже записаны, поэтому сброс идёт и после отмены ctx
 // запроса: контекст без отмены (значения сохраняются) с собственным таймаутом. Ошибка только логируется:
 // в худшем случае отчёт отстаёт до истечения TTL.
-func (s *cached) invalidateReports(ctx context.Context) {
+func (s *cached) invalidateReports(ctx context.Context, userID int64) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), invalidateTimeout)
 	defer cancel()
-	if err := s.cache.DeleteByPrefix(ctx, reportKeyPrefix); err != nil {
-		log.Printf("cache invalidate %s*: %v", reportKeyPrefix, err)
+	prefix := userReportPrefix(userID)
+	if err := s.cache.DeleteByPrefix(ctx, prefix); err != nil {
+		log.Printf("cache invalidate %s*: %v", prefix, err)
 	}
 }
 
-func (s *cached) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
+func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	key := budgetsKey(userID)
 	var hit []domain.Budget
-	if s.lookup(ctx, budgetsCacheKey, &hit) {
+	if s.lookup(ctx, key, &hit) {
+		for i := range hit {
+			hit[i].UserID = userID // в JSON кеша владельца нет: он уже в ключе
+		}
 		return hit, nil
 	}
-	budgets, err := s.Service.ListBudgets(ctx)
+	budgets, err := s.Service.ListBudgets(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	s.store(ctx, budgetsCacheKey, budgets)
+	s.store(ctx, key, budgets)
 	return budgets, nil
 }
 
-func (s *cached) GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error) {
+func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error) {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return domain.ReportSummary{}, err
+	}
 	if err := validateInterval(from, to); err != nil {
 		return domain.ReportSummary{}, err
 	}
-	key := reportKey(from, to)
+	key := reportKey(userID, from, to)
 	var hit domain.ReportSummary
 	if s.lookup(ctx, key, &hit) {
 		return hit, nil
 	}
-	report, err := s.Service.GetReportSummary(ctx, from, to)
+	report, err := s.Service.GetReportSummary(ctx, userID, from, to)
 	if err != nil {
 		return domain.ReportSummary{}, err
 	}

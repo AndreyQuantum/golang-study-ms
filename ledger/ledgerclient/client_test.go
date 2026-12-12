@@ -32,20 +32,20 @@ func (slowImport) partial(ctx context.Context) (ledger.ImportSummary, error) {
 	}}, fmt.Errorf("import interrupted after 5 of 100 transactions: %w", ctx.Err())
 }
 
-func (s slowImport) ImportTransactions(ctx context.Context, _ []ledger.Transaction, _ int) (ledger.ImportSummary, error) {
+func (s slowImport) ImportTransactions(ctx context.Context, _ int64, _ []ledger.Transaction, _ int) (ledger.ImportSummary, error) {
 	return s.partial(ctx)
 }
 
-func (s slowImport) ImportTransactionsCSV(ctx context.Context, _ []byte, _ int) (ledger.ImportSummary, error) {
+func (s slowImport) ImportTransactionsCSV(ctx context.Context, _ int64, _ []byte, _ int) (ledger.ImportSummary, error) {
 	return s.partial(ctx)
 }
 
 var importCalls = map[string]func(ctx context.Context, svc ledger.Service) (ledger.ImportSummary, error){
 	"ImportTransactions": func(ctx context.Context, svc ledger.Service) (ledger.ImportSummary, error) {
-		return svc.ImportTransactions(ctx, []ledger.Transaction{{Amount: 1, Category: "x", Date: day(1)}}, 4)
+		return svc.ImportTransactions(ctx, testUser, []ledger.Transaction{{Amount: 1, Category: "x", Date: day(1)}}, 4)
 	},
 	"ImportTransactionsCSV": func(ctx context.Context, svc ledger.Service) (ledger.ImportSummary, error) {
-		return svc.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2025-09-01,x,1\n"), 4)
+		return svc.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2025-09-01,x,1\n"), 4)
 	},
 }
 
@@ -93,21 +93,23 @@ func TestUnavailable(t *testing.T) {
 	svc := ledgerclient.New(conn)
 
 	calls := map[string]func(ctx context.Context) error{
-		"SetBudget": func(ctx context.Context) error { return svc.SetBudget(ctx, ledger.Budget{Category: "x", Limit: 1}) },
+		"SetBudget": func(ctx context.Context) error {
+			return svc.SetBudget(ctx, testUser, ledger.Budget{Category: "x", Limit: 1})
+		},
 		"ListBudgets": func(ctx context.Context) error {
-			_, err := svc.ListBudgets(ctx)
+			_, err := svc.ListBudgets(ctx, testUser)
 			return err
 		},
 		"AddTransaction": func(ctx context.Context) error {
-			_, err := svc.AddTransaction(ctx, ledger.Transaction{Amount: 1, Category: "x", Date: day(1)})
+			_, err := svc.AddTransaction(ctx, testUser, ledger.Transaction{Amount: 1, Category: "x", Date: day(1)})
 			return err
 		},
 		"ListTransactions": func(ctx context.Context) error {
-			_, err := svc.ListTransactions(ctx)
+			_, err := svc.ListTransactions(ctx, testUser)
 			return err
 		},
 		"GetReportSummary": func(ctx context.Context) error {
-			_, err := svc.GetReportSummary(ctx, day(1), day(30))
+			_, err := svc.GetReportSummary(ctx, testUser, day(1), day(30))
 			return err
 		},
 		"ImportTransactions": func(ctx context.Context) error {
@@ -118,7 +120,7 @@ func TestUnavailable(t *testing.T) {
 			return err
 		},
 		"ExportTransactionsCSV": func(ctx context.Context) error {
-			_, err := svc.ExportTransactionsCSV(ctx)
+			_, err := svc.ExportTransactionsCSV(ctx, testUser)
 			return err
 		},
 		"ImportTransactionsCSV": func(ctx context.Context) error {
@@ -136,3 +138,6 @@ func TestUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// testUser - пользователь, от имени которого тесты вызывают сервис.
+const testUser int64 = 1

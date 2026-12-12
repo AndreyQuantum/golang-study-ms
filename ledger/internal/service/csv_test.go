@@ -45,7 +45,7 @@ func TestExportTransactionsCSV(t *testing.T) {
 	ctx := context.Background()
 	svc := newService()
 
-	got, err := svc.ExportTransactionsCSV(ctx)
+	got, err := svc.ExportTransactionsCSV(ctx, testUser)
 	require.NoError(t, err)
 	assert.Equal(t, "id,date,category,amount,description\n", string(got))
 
@@ -53,10 +53,10 @@ func TestExportTransactionsCSV(t *testing.T) {
 		{Amount: 450, Category: "еда", Description: "ланч", Date: day(10, 10)},
 		{Amount: 12.345, Category: "такси", Description: "a, \"b\"", Date: day(10, 1)},
 	} {
-		_, err := svc.AddTransaction(ctx, tx)
+		_, err := svc.AddTransaction(ctx, testUser, tx)
 		require.NoError(t, err)
 	}
-	got, err = svc.ExportTransactionsCSV(ctx)
+	got, err = svc.ExportTransactionsCSV(ctx, testUser)
 	require.NoError(t, err)
 	// порядок - как у ListTransactions (memory - порядок вставки), сумма уже округлена сервисом
 	assert.Equal(t, "id,date,category,amount,description\n"+
@@ -67,7 +67,7 @@ func TestExportTransactionsCSV(t *testing.T) {
 func TestExportTransactionsCSVError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := newService().ExportTransactionsCSV(ctx)
+	_, err := newService().ExportTransactionsCSV(ctx, testUser)
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
@@ -140,10 +140,10 @@ func TestImportTransactionsCSV(t *testing.T) {
 			ctx := context.Background()
 			svc := newService()
 			for _, b := range tt.budgets {
-				require.NoError(t, svc.SetBudget(ctx, b))
+				require.NoError(t, svc.SetBudget(ctx, testUser, b))
 			}
 
-			summary, err := svc.ImportTransactionsCSV(ctx, []byte(tt.csv), tt.workers)
+			summary, err := svc.ImportTransactionsCSV(ctx, testUser, []byte(tt.csv), tt.workers)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantAccepted, summary.Accepted)
 			assert.Equal(t, len(summary.Errors), summary.Rejected)
@@ -156,7 +156,7 @@ func TestImportTransactionsCSV(t *testing.T) {
 				assert.Greater(t, e.Index, prev, "ошибки по возрастанию строки")
 				prev = e.Index
 			}
-			stored, err := svc.ListTransactions(ctx)
+			stored, err := svc.ListTransactions(ctx, testUser)
 			require.NoError(t, err)
 			assert.Len(t, stored, tt.wantStored)
 		})
@@ -166,11 +166,11 @@ func TestImportTransactionsCSV(t *testing.T) {
 func TestImportTransactionsCSVBudgetRejectsMapToLines(t *testing.T) {
 	ctx := context.Background()
 	svc := newService()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 50}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "еда", Limit: 50}))
 	// строка 2 - ошибка разбора, строки 3..12 - по 10 в "еда": принимаются 5, остальные 5 - budget exceeded
 	data := "date,category,amount\nbad,еда,1\n" + strings.TrimPrefix(csvRows(10, "еда", 10), "date,category,amount\n")
 
-	summary, err := svc.ImportTransactionsCSV(ctx, []byte(data), 8)
+	summary, err := svc.ImportTransactionsCSV(ctx, testUser, []byte(data), 8)
 	require.NoError(t, err)
 	assert.Equal(t, 5, summary.Accepted)
 	assert.Equal(t, 6, summary.Rejected)
@@ -184,7 +184,7 @@ func TestImportTransactionsCSVBudgetRejectsMapToLines(t *testing.T) {
 }
 
 func TestImportTransactionsCSVErrorsUnwrap(t *testing.T) {
-	summary, err := newService().ImportTransactionsCSV(context.Background(), []byte("date,category,amount\n2026-10-01,еда,abc\n"), 1)
+	summary, err := newService().ImportTransactionsCSV(context.Background(), testUser, []byte("date,category,amount\n2026-10-01,еда,abc\n"), 1)
 	require.NoError(t, err)
 	require.Len(t, summary.Errors, 1)
 	var ve *domain.ValidationError
@@ -210,7 +210,7 @@ func TestImportTransactionsCSVArgumentErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sp := newSpy()
-			summary, err := sp.service().ImportTransactionsCSV(context.Background(), []byte(tt.csv), tt.workers)
+			summary, err := sp.service().ImportTransactionsCSV(context.Background(), testUser, []byte(tt.csv), tt.workers)
 			var ve *domain.ValidationError
 			require.ErrorAs(t, err, &ve)
 			assert.Equal(t, tt.field, ve.Field)
@@ -239,7 +239,7 @@ func TestImportTransactionsCSVCancelPartialSummary(t *testing.T) {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		s, err := bt.service().ImportTransactionsCSV(ctx, []byte(data), 1)
+		s, err := bt.service().ImportTransactionsCSV(ctx, testUser, []byte(data), 1)
 		ch <- res{s, err}
 	}()
 	bt.waitEntered(t, 1)
@@ -261,7 +261,7 @@ func TestImportTransactionsCSVCancelPartialSummary(t *testing.T) {
 func TestImportTransactionsCSVCanceledBeforeStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	summary, err := newService().ImportTransactionsCSV(ctx, []byte("date,category,amount\nx,a,1\n2026-10-01,a,1\n"), 2)
+	summary, err := newService().ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\nx,a,1\n2026-10-01,a,1\n"), 2)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, context.Canceled))
 	assert.Zero(t, summary.Accepted)

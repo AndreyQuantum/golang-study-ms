@@ -86,6 +86,9 @@ func demoCheckValid() {
 	fmt.Println()
 }
 
+// demoUserID - пользователь демо: сервис хранит данные по пользователям, а у демо входа нет.
+const demoUserID int64 = 1
+
 // seedBudgets читает JSON с бюджетами потоком (os.Open + bufio.Reader, ДЗ 3) и сохраняет их через ledger.LoadBudgets.
 func seedBudgets(ctx context.Context, svc ledger.Service, path string) error {
 	f, err := os.Open(path)
@@ -94,10 +97,10 @@ func seedBudgets(ctx context.Context, svc ledger.Service, path string) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	if err := ledger.LoadBudgets(ctx, svc, bufio.NewReader(f)); err != nil {
+	if err := ledger.LoadBudgets(ctx, svc, demoUserID, bufio.NewReader(f)); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	budgets, err := svc.ListBudgets(ctx)
+	budgets, err := svc.ListBudgets(ctx, demoUserID)
 	if err != nil {
 		return fmt.Errorf("list budgets: %w", err)
 	}
@@ -126,7 +129,7 @@ func runDemo(ctx context.Context, svc ledger.Service) {
 }
 
 func addTransaction(ctx context.Context, svc ledger.Service, tx ledger.Transaction) {
-	_, err := svc.AddTransaction(ctx, tx)
+	_, err := svc.AddTransaction(ctx, demoUserID, tx)
 	var ve *ledger.ValidationError
 	switch {
 	case err == nil:
@@ -141,7 +144,7 @@ func addTransaction(ctx context.Context, svc ledger.Service, tx ledger.Transacti
 }
 
 func printBudgets(ctx context.Context, svc ledger.Service) {
-	budgets, err := svc.ListBudgets(ctx)
+	budgets, err := svc.ListBudgets(ctx, demoUserID)
 	if err != nil {
 		log.Printf("list budgets: %v", err)
 		return
@@ -153,7 +156,7 @@ func printBudgets(ctx context.Context, svc ledger.Service) {
 }
 
 func printTransactions(ctx context.Context, svc ledger.Service) {
-	txs, err := svc.ListTransactions(ctx)
+	txs, err := svc.ListTransactions(ctx, demoUserID)
 	if err != nil {
 		log.Printf("list transactions: %v", err)
 		return
@@ -173,7 +176,7 @@ func printReport(ctx context.Context, svc ledger.Service) {
 	fmt.Printf("\nОтчет за %s - %s (запрашиваем дважды, смотрите cache miss / cache hit в логе):\n",
 		from.Format("2006-01-02"), to.Format("2006-01-02"))
 	for range 2 {
-		report, err := svc.GetReportSummary(ctx, from, to)
+		report, err := svc.GetReportSummary(ctx, demoUserID, from, to)
 		if err != nil {
 			log.Printf("report summary: %v", err)
 			return

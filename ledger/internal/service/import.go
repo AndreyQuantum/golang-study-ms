@@ -35,8 +35,11 @@ type importResult struct {
 // Если ctx отменён или истёк до обработки всех элементов, возвращается частичная сводка и ошибка, оборачивающая ctx.Err().
 // Необработанные и прерванные отменой элементы не входят ни в Accepted, ни в Rejected. Если отмена пришла уже после
 // обработки всех элементов, ошибки нет. Ошибки в сводке отсортированы по индексу элемента в исходном срезе.
-func (s *service) ImportTransactions(ctx context.Context, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
+func (s *service) ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
 	empty := domain.ImportSummary{Errors: []domain.ImportError{}}
+	if err := domain.ValidateUserID(userID); err != nil {
+		return empty, err
+	}
 	if err := validateWorkers(workers); err != nil {
 		return empty, err
 	}
@@ -78,7 +81,7 @@ func (s *service) ImportTransactions(ctx context.Context, txs []domain.Transacti
 					return
 				default:
 				}
-				_, err := s.AddTransaction(ctx, job.tx)
+				_, err := s.AddTransaction(ctx, userID, job.tx)
 				if err != nil && ctx.Err() != nil && !isDomainError(err) {
 					continue // прервано отменой: элемент не считается ни принятым, ни отклонённым
 				}

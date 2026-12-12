@@ -130,8 +130,8 @@ go run ./cmd/demo -seed budgets.json -demo
 
 ```sh
 grpcurl -plaintext localhost:50051 list
-grpcurl -plaintext -d '{"budget":{"category":"еда","limit":500}}' localhost:50051 ledger.v1.LedgerService/SetBudget
-grpcurl -plaintext -d '{"transaction":{"amount":0,"category":"еда","date":"2025-09-10"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
+grpcurl -plaintext -d '{"user_id":1,"budget":{"category":"еда","limit":500}}' localhost:50051 ledger.v1.LedgerService/SetBudget
+grpcurl -plaintext -d '{"user_id":1,"transaction":{"amount":0,"category":"еда","date":"2025-09-10"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
 # ERROR: Code: InvalidArgument  Message: amount must be positive  (+ details: google.rpc.BadRequest, field "amount")
 grpcurl -plaintext -d '{"transactions":[{"amount":10,"category":"еда","date":"2025-09-12"},{"amount":1,"category":"еда","date":"12.09.2025"}],"workers":2}' \
   localhost:50051 ledger.v1.LedgerService/ImportTransactions
@@ -142,8 +142,8 @@ grpcurl -plaintext -d '{"transactions":[{"amount":10,"category":"еда","date":
 
 | Ключ                              | Что хранит                 | TTL | Инвалидация                  |
 |-----------------------------------|----------------------------|-----|------------------------------|
-| `report:summary:<from>:<to>`      | отчёт за интервал          | 30s | все `report:summary:*` (SCAN + DEL) после успешных `AddTransaction` и `SetBudget` и после импорта (JSON и CSV) с `Accepted > 0` |
-| `budgets:all`                     | список бюджетов            | 30s | `DEL` после успешного `SetBudget` |
+| `report:summary:<user>:<from>:<to>` | отчёт за интервал          | 30s | все `report:summary:<user>:*` этого пользователя (SCAN + DEL) после успешных `AddTransaction` и `SetBudget` и после импорта (JSON и CSV) с `Accepted > 0` |
+| `budgets:<user>`                  | список бюджетов            | 30s | `DEL` после успешного `SetBudget` |
 
 Сброс отчётов делает `Cache.DeleteByPrefix(ctx, "report:summary:")`: в Redis это обход `SCAN` с `MATCH report:summary:*` (COUNT 100) и `DEL` найденных ключей после
 каждого шага, без `KEYS`, который блокирует Redis на всё время обхода. Данные к этому моменту уже записаны, поэтому сброс идёт и после отмены `ctx` запроса
@@ -192,14 +192,14 @@ gateway ──> ledgerclient ──> api/ledgerv1 (proto)  ── gRPC ──>  
 
 ```go
 type Service interface {
-    SetBudget(ctx context.Context, b Budget) error
-    ListBudgets(ctx context.Context) ([]Budget, error)
-    AddTransaction(ctx context.Context, tx Transaction) (Transaction, error)
-    ListTransactions(ctx context.Context) ([]Transaction, error)
-    GetReportSummary(ctx context.Context, from, to time.Time) (ReportSummary, error)
-    ImportTransactions(ctx context.Context, txs []Transaction, workers int) (ImportSummary, error)
-    ExportTransactionsCSV(ctx context.Context) ([]byte, error)
-    ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (ImportSummary, error)
+    SetBudget(ctx context.Context, userID int64, b Budget) error
+    ListBudgets(ctx context.Context, userID int64) ([]Budget, error)
+    AddTransaction(ctx context.Context, userID int64, tx Transaction) (Transaction, error)
+    ListTransactions(ctx context.Context, userID int64) ([]Transaction, error)
+    GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (ReportSummary, error)
+    ImportTransactions(ctx context.Context, userID int64, txs []Transaction, workers int) (ImportSummary, error)
+    ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error)
+    ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (ImportSummary, error)
 }
 
 type CategoryTotal struct {
@@ -220,7 +220,8 @@ func CheckValid(v Validatable) error
 var ErrBudgetExceeded error
 ```
 
-Первым параметром у всех методов идёт `ctx`. `SetBudget` и `AddTransaction` сначала вызывают `Validate`; `GetReportSummary` требует непустые
+Первым параметром у всех методов идёт `ctx`, вторым - `userID`: данные разных пользователей изолированы (бюджет уникален по `(user_id, category)`,
+миграция `00003_user_scope.sql`), `userID <= 0` даёт `*ValidationError` с `Field` `user_id`, по gRPC - `INVALID_ARGUMENT`. `SetBudget` и `AddTransaction` сначала вызывают `Validate`; `GetReportSummary` требует непустые
 `from`/`to` и `from <= to`, иначе возвращает `*ValidationError`. `GetReportSummary` отменяется через `ctx`: ошибка оборачивает `context.Canceled` или
 `context.DeadlineExceeded` (`errors.Is` работает), а все горутины расчёта и heartbeat завершены к возврату из метода. Транзакция в категории без бюджета добавляется без ограничений.
 

@@ -48,14 +48,14 @@ func New(svc service.Service) *Server {
 }
 
 func (s *Server) SetBudget(ctx context.Context, req *ledgerv1.SetBudgetRequest) (*ledgerv1.SetBudgetResponse, error) {
-	if err := s.svc.SetBudget(ctx, grpcconv.BudgetFromProto(req.GetBudget())); err != nil {
+	if err := s.svc.SetBudget(ctx, req.GetUserId(), grpcconv.BudgetFromProto(req.GetBudget())); err != nil {
 		return nil, s.toStatus(ctx, "SetBudget", err)
 	}
 	return &ledgerv1.SetBudgetResponse{}, nil
 }
 
-func (s *Server) ListBudgets(ctx context.Context, _ *ledgerv1.ListBudgetsRequest) (*ledgerv1.ListBudgetsResponse, error) {
-	budgets, err := s.svc.ListBudgets(ctx)
+func (s *Server) ListBudgets(ctx context.Context, req *ledgerv1.ListBudgetsRequest) (*ledgerv1.ListBudgetsResponse, error) {
+	budgets, err := s.svc.ListBudgets(ctx, req.GetUserId())
 	if err != nil {
 		return nil, s.toStatus(ctx, "ListBudgets", err)
 	}
@@ -71,15 +71,15 @@ func (s *Server) AddTransaction(ctx context.Context, req *ledgerv1.AddTransactio
 	if err != nil {
 		return nil, s.toStatus(ctx, "AddTransaction", err)
 	}
-	saved, err := s.svc.AddTransaction(ctx, tx)
+	saved, err := s.svc.AddTransaction(ctx, req.GetUserId(), tx)
 	if err != nil {
 		return nil, s.toStatus(ctx, "AddTransaction", err)
 	}
 	return &ledgerv1.AddTransactionResponse{Transaction: grpcconv.TransactionToProto(saved)}, nil
 }
 
-func (s *Server) ListTransactions(ctx context.Context, _ *ledgerv1.ListTransactionsRequest) (*ledgerv1.ListTransactionsResponse, error) {
-	txs, err := s.svc.ListTransactions(ctx)
+func (s *Server) ListTransactions(ctx context.Context, req *ledgerv1.ListTransactionsRequest) (*ledgerv1.ListTransactionsResponse, error) {
+	txs, err := s.svc.ListTransactions(ctx, req.GetUserId())
 	if err != nil {
 		return nil, s.toStatus(ctx, "ListTransactions", err)
 	}
@@ -95,7 +95,7 @@ func (s *Server) GetReportSummary(ctx context.Context, req *ledgerv1.GetReportSu
 	if err != nil {
 		return nil, s.toStatus(ctx, "GetReportSummary", err)
 	}
-	report, err := s.svc.GetReportSummary(ctx, from, to)
+	report, err := s.svc.GetReportSummary(ctx, req.GetUserId(), from, to)
 	if err != nil {
 		return nil, s.toStatus(ctx, "GetReportSummary", err)
 	}
@@ -126,7 +126,7 @@ func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTra
 
 	ctx, cancel := withSoftTimeout(ctx, req.GetSoftTimeoutMs())
 	defer cancel()
-	summary, err := s.svc.ImportTransactions(ctx, valid, int(req.GetWorkers()))
+	summary, err := s.svc.ImportTransactions(ctx, req.GetUserId(), valid, int(req.GetWorkers()))
 
 	errs := make([]domain.ImportError, 0, len(convErrs)+len(summary.Errors))
 	errs = append(errs, convErrs...)
@@ -146,8 +146,8 @@ func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTra
 	return &ledgerv1.ImportTransactionsResponse{Summary: pb}, nil
 }
 
-func (s *Server) ExportTransactionsCSV(ctx context.Context, _ *ledgerv1.ExportTransactionsCSVRequest) (*ledgerv1.ExportTransactionsCSVResponse, error) {
-	data, err := s.svc.ExportTransactionsCSV(ctx)
+func (s *Server) ExportTransactionsCSV(ctx context.Context, req *ledgerv1.ExportTransactionsCSVRequest) (*ledgerv1.ExportTransactionsCSVResponse, error) {
+	data, err := s.svc.ExportTransactionsCSV(ctx, req.GetUserId())
 	if err != nil {
 		return nil, s.toStatus(ctx, "ExportTransactionsCSV", err)
 	}
@@ -157,7 +157,7 @@ func (s *Server) ExportTransactionsCSV(ctx context.Context, _ *ledgerv1.ExportTr
 func (s *Server) ImportTransactionsCSV(ctx context.Context, req *ledgerv1.ImportTransactionsCSVRequest) (*ledgerv1.ImportTransactionsCSVResponse, error) {
 	ctx, cancel := withSoftTimeout(ctx, req.GetSoftTimeoutMs())
 	defer cancel()
-	summary, err := s.svc.ImportTransactionsCSV(ctx, req.GetData(), int(req.GetWorkers()))
+	summary, err := s.svc.ImportTransactionsCSV(ctx, req.GetUserId(), req.GetData(), int(req.GetWorkers()))
 	pb, err := s.importResult(ctx, "ImportTransactionsCSV", summary, err)
 	if err != nil {
 		return nil, err

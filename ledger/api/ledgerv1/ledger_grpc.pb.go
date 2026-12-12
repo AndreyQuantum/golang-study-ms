@@ -36,9 +36,12 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
+// Данные изолированы по пользователям: каждый запрос несёт user_id, и сервис видит и меняет только данные этого
+// пользователя. Gateway берёт user_id из проверенного JWT.
+//
 // Ошибки, общие для всех методов:
 //
-//	INVALID_ARGUMENT    - ошибка валидации; сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
+//	INVALID_ARGUMENT    - ошибка валидации (в том числе user_id <= 0, поле "user_id"); сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
 //	FAILED_PRECONDITION - "budget exceeded" (транзакция превышает бюджет категории);
 //	DEADLINE_EXCEEDED, CANCELED - истёк дедлайн или вызов отменён;
 //	INTERNAL            - "internal error" (подробности только в логе сервера).
@@ -155,9 +158,12 @@ func (c *ledgerServiceClient) ImportTransactionsCSV(ctx context.Context, in *Imp
 // All implementations must embed UnimplementedLedgerServiceServer
 // for forward compatibility.
 //
+// Данные изолированы по пользователям: каждый запрос несёт user_id, и сервис видит и меняет только данные этого
+// пользователя. Gateway берёт user_id из проверенного JWT.
+//
 // Ошибки, общие для всех методов:
 //
-//	INVALID_ARGUMENT    - ошибка валидации; сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
+//	INVALID_ARGUMENT    - ошибка валидации (в том числе user_id <= 0, поле "user_id"); сообщение = текст ошибки, поле - в деталях google.rpc.BadRequest (field_violations[0].field);
 //	FAILED_PRECONDITION - "budget exceeded" (транзакция превышает бюджет категории);
 //	DEADLINE_EXCEEDED, CANCELED - истёк дедлайн или вызов отменён;
 //	INTERNAL            - "internal error" (подробности только в логе сервера).

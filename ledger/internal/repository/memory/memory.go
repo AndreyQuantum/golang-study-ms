@@ -6,23 +6,30 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
 )
 
+// budgetKey - бюджет уникален в пределах пользователя.
+type budgetKey struct {
+	userID   int64
+	category string
+}
+
 // Store держит бюджеты и расходы под одним mutex.
 type Store struct {
 	mu       sync.Mutex
-	budgets  map[string]domain.Budget
+	budgets  map[budgetKey]domain.Budget
 	expenses []domain.Transaction
 }
 
 var _ domain.TxManager = (*Store)(nil)
 
 func New() *Store {
-	return &Store{budgets: map[string]domain.Budget{}}
+	return &Store{budgets: map[budgetKey]domain.Budget{}}
 }
 
 // Repos возвращает репозитории для вызовов вне транзакции: каждый метод сам берёт mutex.
@@ -67,21 +74,22 @@ type budgetRepo struct {
 	locked bool
 }
 
-func (r *budgetRepo) Upsert(ctx context.Context, b domain.Budget) error {
+func (r *budgetRepo) Upsert(ctx context.Context, userID int64, b domain.Budget) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	defer r.s.lock(r.locked)()
-	r.s.budgets[b.Category] = b
+	b.UserID = userID
+	r.s.budgets[budgetKey{userID, b.Category}] = b
 	return nil
 }
 
-func (r *budgetRepo) GetByCategory(ctx context.Context, category string) (domain.Budget, error) {
+func (r *budgetRepo) GetByCategory(ctx context.Context, userID int64, category string) (domain.Budget, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.Budget{}, err
 	}
 	defer r.s.lock(r.locked)()
-	b, ok := r.s.budgets[category]
+	b, ok := r.s.budgets[budgetKey{userID, category}]
 	if !ok {
 		return domain.Budget{}, domain.ErrNotFound
 	}
@@ -89,19 +97,22 @@ func (r *budgetRepo) GetByCategory(ctx context.Context, category string) (domain
 }
 
 // GetByCategoryForUpdate: блокировка уже держится mutex'ом транзакции.
-func (r *budgetRepo) GetByCategoryForUpdate(ctx context.Context, category string) (domain.Budget, error) {
-	return r.GetByCategory(ctx, category)
+func (r *budgetRepo) GetByCategoryForUpdate(ctx context.Context, userID int64, category string) (domain.Budget, error) {
+	return r.GetByCategory(ctx, userID, category)
 }
 
-func (r *budgetRepo) List(ctx context.Context) ([]domain.Budget, error) {
+func (r *budgetRepo) List(ctx context.Context, userID int64) ([]domain.Budget, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	defer r.s.lock(r.locked)()
-	result := make([]domain.Budget, 0, len(r.s.budgets))
-	for _, category := range slices.Sorted(maps.Keys(r.s.budgets)) {
-		result = append(result, r.s.budgets[category])
+	result := []domain.Budget{}
+	for k, b := range r.s.budgets {
+		if k.userID == userID {
+			result = append(result, b)
+		}
 	}
+	slices.SortFunc(result, func(a, b domain.Budget) int { return strings.Compare(a.Category, b.Category) })
 	return result, nil
 }
 
@@ -110,39 +121,46 @@ type expenseRepo struct {
 	locked bool
 }
 
-func (r *expenseRepo) Add(ctx context.Context, t domain.Transaction) (domain.Transaction, error) {
+func (r *expenseRepo) Add(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.Transaction{}, err
 	}
 	defer r.s.lock(r.locked)()
 	t.ID = len(r.s.expenses) + 1
+	t.UserID = userID
 	r.s.expenses = append(r.s.expenses, t)
 	return t, nil
 }
 
-func (r *expenseRepo) List(ctx context.Context) ([]domain.Transaction, error) {
+func (r *expenseRepo) List(ctx context.Context, userID int64) ([]domain.Transaction, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	defer r.s.lock(r.locked)()
-	return append([]domain.Transaction{}, r.s.expenses...), nil
+	result := []domain.Transaction{}
+	for _, t := range r.s.expenses {
+		if t.UserID == userID {
+			result = append(result, t)
+		}
+	}
+	return result, nil
 }
 
-func (r *expenseRepo) SumByCategory(ctx context.Context, category string) (domain.Money, error) {
+func (r *expenseRepo) SumByCategory(ctx context.Context, userID int64, category string) (domain.Money, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	defer r.s.lock(r.locked)()
 	var sum domain.Money
 	for _, t := range r.s.expenses {
-		if t.Category == category {
+		if t.UserID == userID && t.Category == category {
 			sum += domain.MoneyFromFloat(t.Amount)
 		}
 	}
 	return sum, nil
 }
 
-func (r *expenseRepo) TotalsByCategory(ctx context.Context, from, to time.Time) ([]domain.CategoryTotal, error) {
+func (r *expenseRepo) TotalsByCategory(ctx context.Context, userID int64, from, to time.Time) ([]domain.CategoryTotal, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -151,7 +169,7 @@ func (r *expenseRepo) TotalsByCategory(ctx context.Context, from, to time.Time) 
 	sums := map[string]domain.Money{}
 	for _, t := range r.s.expenses {
 		day := dayUTC(t.Date)
-		if day.Before(from) || day.After(to) {
+		if t.UserID != userID || day.Before(from) || day.After(to) {
 			continue
 		}
 		sums[t.Category] += domain.MoneyFromFloat(t.Amount)
@@ -163,7 +181,7 @@ func (r *expenseRepo) TotalsByCategory(ctx context.Context, from, to time.Time) 
 	return result, nil
 }
 
-func (r *expenseRepo) Categories(ctx context.Context, from, to time.Time) ([]string, error) {
+func (r *expenseRepo) Categories(ctx context.Context, userID int64, from, to time.Time) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -172,7 +190,7 @@ func (r *expenseRepo) Categories(ctx context.Context, from, to time.Time) ([]str
 	set := map[string]struct{}{}
 	for _, t := range r.s.expenses {
 		day := dayUTC(t.Date)
-		if day.Before(from) || day.After(to) {
+		if t.UserID != userID || day.Before(from) || day.After(to) {
 			continue
 		}
 		set[t.Category] = struct{}{}
@@ -184,7 +202,7 @@ func (r *expenseRepo) Categories(ctx context.Context, from, to time.Time) ([]str
 	return result, nil
 }
 
-func (r *expenseRepo) SumByCategoryBetween(ctx context.Context, category string, from, to time.Time) (domain.Money, error) {
+func (r *expenseRepo) SumByCategoryBetween(ctx context.Context, userID int64, category string, from, to time.Time) (domain.Money, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -193,7 +211,7 @@ func (r *expenseRepo) SumByCategoryBetween(ctx context.Context, category string,
 	var sum domain.Money
 	for _, t := range r.s.expenses {
 		day := dayUTC(t.Date)
-		if t.Category != category || day.Before(from) || day.After(to) {
+		if t.UserID != userID || t.Category != category || day.Before(from) || day.After(to) {
 			continue
 		}
 		sum += domain.MoneyFromFloat(t.Amount)

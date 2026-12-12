@@ -50,7 +50,7 @@ type probeExpenses struct {
 	canceledSeen atomic.Int32
 }
 
-func (p *probeExpenses) SumByCategoryBetween(ctx context.Context, category string, from, to time.Time) (domain.Money, error) {
+func (p *probeExpenses) SumByCategoryBetween(ctx context.Context, userID int64, category string, from, to time.Time) (domain.Money, error) {
 	p.calls.Add(1)
 	n := p.active.Add(1)
 	defer p.active.Add(-1)
@@ -89,7 +89,7 @@ func (p *probeExpenses) SumByCategoryBetween(ctx context.Context, category strin
 		p.canceledSeen.Add(1)
 		return 0, ctx.Err()
 	}
-	return p.ExpenseRepository.SumByCategoryBetween(ctx, category, from, to)
+	return p.ExpenseRepository.SumByCategoryBetween(ctx, userID, category, from, to)
 }
 
 // lockedLog - потокобезопасный logf: вся история под mutex, в канал строки уходят неблокирующе.
@@ -134,7 +134,7 @@ func newProbe(t *testing.T, cats []string, mode probeMode, opts ...Option) (Serv
 	st := memory.New()
 	repos := st.Repos()
 	for i, c := range cats {
-		_, err := repos.Expenses.Add(context.Background(), domain.Transaction{Amount: float64(i + 1), Category: c, Date: day(10, 10)})
+		_, err := repos.Expenses.Add(context.Background(), testUser, domain.Transaction{Amount: float64(i + 1), Category: c, Date: day(10, 10)})
 		require.NoError(t, err)
 	}
 	p := &probeExpenses{
@@ -156,7 +156,7 @@ type reportResult struct {
 func startReport(ctx context.Context, svc Service, from, to time.Time) <-chan reportResult {
 	ch := make(chan reportResult, 1)
 	go func() {
-		r, err := svc.GetReportSummary(ctx, from, to)
+		r, err := svc.GetReportSummary(ctx, testUser, from, to)
 		ch <- reportResult{r, err}
 	}()
 	return ch
@@ -217,11 +217,11 @@ func TestReportMatchesTotalsByCategory(t *testing.T) {
 		{Amount: 999, Category: "food", Date: day(9, 30)},
 		{Amount: 999, Category: "health", Date: day(10, 11)},
 	} {
-		_, err := svc.AddTransaction(ctx, tx)
+		_, err := svc.AddTransaction(ctx, testUser, tx)
 		require.NoError(t, err)
 	}
 
-	got, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	got, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, domain.ReportSummary{
 		From:  "2026-10-01",
@@ -235,21 +235,21 @@ func TestReportMatchesTotalsByCategory(t *testing.T) {
 	}, got)
 
 	// эталон - один запрос с GROUP BY
-	oracle, err := st.Repos().Expenses.TotalsByCategory(ctx, day(10, 1), day(10, 10))
+	oracle, err := st.Repos().Expenses.TotalsByCategory(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, oracle, got.Categories)
 }
 
 func TestReportEmptyAndSingleDay(t *testing.T) {
 	svc, _, _ := newProbe(t, nil, modePass)
-	got, err := svc.GetReportSummary(context.Background(), day(10, 1), day(10, 31))
+	got, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	assert.NotNil(t, got.Categories)
 	assert.Empty(t, got.Categories)
 	assert.Equal(t, 0.0, got.Total)
 
 	svc, _, _ = newProbe(t, []string{"a", "b"}, modePass)
-	got, err = svc.GetReportSummary(context.Background(), day(10, 10), day(10, 10).Add(5*time.Hour))
+	got, err = svc.GetReportSummary(context.Background(), testUser, day(10, 10), day(10, 10).Add(5*time.Hour))
 	require.NoError(t, err)
 	assert.Equal(t, 3.0, got.Total)
 	assert.Len(t, got.Categories, 2)
@@ -336,7 +336,7 @@ func TestReportCanceledBeforeStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	_, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.ErrorIs(t, err, context.Canceled)
 	assert.EqualValues(t, 0, p.calls.Load())
 }
@@ -373,7 +373,7 @@ func TestReportNoGoroutineLeak(t *testing.T) {
 	before := runtime.NumGoroutine()
 	for i := range 50 {
 		svc, _, _ := newProbe(t, catNames(3), modePass, WithHeartbeatInterval(time.Millisecond))
-		_, err := svc.GetReportSummary(context.Background(), day(10, 1), day(10, 31))
+		_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 31))
 		require.NoError(t, err)
 
 		svc, p, _ := newProbe(t, catNames(3), modeCtx, WithHeartbeatInterval(time.Millisecond))
@@ -400,7 +400,7 @@ func TestReportIsRaceFree(t *testing.T) {
 	st := memory.New()
 	svc := New(st.Repos(), st, WithHeartbeatInterval(time.Millisecond), WithLogf(func(string, ...any) {}))
 	for i, c := range catNames(6) {
-		_, err := svc.AddTransaction(context.Background(), domain.Transaction{Amount: float64(i + 1), Category: c, Date: day(10, 10)})
+		_, err := svc.AddTransaction(context.Background(), testUser, domain.Transaction{Amount: float64(i + 1), Category: c, Date: day(10, 10)})
 		require.NoError(t, err)
 	}
 
@@ -412,7 +412,7 @@ func TestReportIsRaceFree(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = svc.GetReportSummary(context.Background(), day(10, 1), day(10, 31))
+			results[i], errs[i] = svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 31))
 		}()
 	}
 	wg.Wait()
@@ -524,15 +524,15 @@ func TestReportWithBudgets(t *testing.T) {
 			ctx := context.Background()
 			// расходы пишутся мимо правила бюджета: отчёт должен показывать и перерасход
 			for _, e := range tt.expenses {
-				_, err := repos.Expenses.Add(ctx, domain.Transaction{Amount: e.amount, Category: e.category, Date: e.date})
+				_, err := repos.Expenses.Add(ctx, testUser, domain.Transaction{Amount: e.amount, Category: e.category, Date: e.date})
 				require.NoError(t, err)
 			}
 			svc := New(repos, st, WithLogf(func(string, ...any) {}))
 			for _, b := range tt.budgets {
-				require.NoError(t, svc.SetBudget(ctx, b))
+				require.NoError(t, svc.SetBudget(ctx, testUser, b))
 			}
 
-			got, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 31))
+			got, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 			require.NoError(t, err)
 			assert.Equal(t, domain.ReportSummary{From: "2026-10-01", To: "2026-10-31", Total: tt.wantTotal, Categories: tt.want}, got)
 		})
@@ -543,11 +543,11 @@ func TestReportOverspentBudget(t *testing.T) {
 	st := memory.New()
 	repos := st.Repos()
 	ctx := context.Background()
-	_, err := repos.Expenses.Add(ctx, domain.Transaction{Amount: 750, Category: "еда", Date: day(10, 1)})
+	_, err := repos.Expenses.Add(ctx, testUser, domain.Transaction{Amount: 750, Category: "еда", Date: day(10, 1)})
 	require.NoError(t, err)
-	require.NoError(t, repos.Budgets.Upsert(ctx, domain.Budget{Category: "еда", Limit: 500}))
+	require.NoError(t, repos.Budgets.Upsert(ctx, testUser, domain.Budget{Category: "еда", Limit: 500}))
 
-	got, err := New(repos, st).GetReportSummary(ctx, day(10, 1), day(10, 31))
+	got, err := New(repos, st).GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	require.Len(t, got.Categories, 1)
 	require.NotNil(t, got.Categories[0].PercentOfBudget)
@@ -560,14 +560,14 @@ type failingBudgets struct {
 	err error
 }
 
-func (f failingBudgets) List(context.Context) ([]domain.Budget, error) { return nil, f.err }
+func (f failingBudgets) List(context.Context, int64) ([]domain.Budget, error) { return nil, f.err }
 
 func TestReportBudgetsErrorAborts(t *testing.T) {
 	svc, p, lg := newProbe(t, catNames(2), modePass)
 	s := svc.(*service)
 	s.repos.Budgets = failingBudgets{BudgetRepository: s.repos.Budgets, err: errBoom}
 
-	_, err := svc.GetReportSummary(context.Background(), day(10, 1), day(10, 31))
+	_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 31))
 	require.ErrorIs(t, err, errBoom)
 	assert.EqualValues(t, 0, p.active.Load())
 	assert.Equal(t, 1, lg.count("report: calculation aborted"))
@@ -577,11 +577,11 @@ func TestReportBudgetsErrorAborts(t *testing.T) {
 func TestReportBudgetsCanceledContext(t *testing.T) {
 	svc, _, lg := newProbe(t, catNames(2), modeCtx)
 	s := svc.(*service)
-	require.NoError(t, s.repos.Budgets.Upsert(context.Background(), domain.Budget{Category: "cat00", Limit: 10}))
+	require.NoError(t, s.repos.Budgets.Upsert(context.Background(), testUser, domain.Budget{Category: "cat00", Limit: 10}))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
-	_, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	_, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Equal(t, 1, lg.count("report: heartbeat stopped"))
 }

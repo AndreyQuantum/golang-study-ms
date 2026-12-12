@@ -14,20 +14,21 @@ import (
 
 const dateLayout = domain.DateLayout
 
-// Service - то, что видят gateway и демо. Первым параметром всегда идёт ctx.
+// Service - то, что видят gateway и демо. Первым параметром всегда идёт ctx, вторым - userID: данные разных
+// пользователей изолированы, userID <= 0 - *domain.ValidationError с Field "user_id".
 type Service interface {
-	SetBudget(ctx context.Context, b domain.Budget) error
-	ListBudgets(ctx context.Context) ([]domain.Budget, error)
-	AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error)
-	ListTransactions(ctx context.Context) ([]domain.Transaction, error)
-	GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error)
+	SetBudget(ctx context.Context, userID int64, b domain.Budget) error
+	ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error)
+	AddTransaction(ctx context.Context, userID int64, tx domain.Transaction) (domain.Transaction, error)
+	ListTransactions(ctx context.Context, userID int64) ([]domain.Transaction, error)
+	GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error)
 	// ImportTransactions добавляет пакет транзакций пулом из workers горутин; см. import.go.
-	ImportTransactions(ctx context.Context, txs []domain.Transaction, workers int) (domain.ImportSummary, error)
+	ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error)
 	// ExportTransactionsCSV отдаёт все транзакции в CSV в порядке ListTransactions; см. csv.go.
-	ExportTransactionsCSV(ctx context.Context) ([]byte, error)
+	ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error)
 	// ImportTransactionsCSV импортирует транзакции из CSV пулом ImportTransactions. Ошибки файла - *domain.ValidationError
 	// с Field "file"; ошибки строк - в сводке, ImportError.Index = номер строки файла; см. csv.go.
-	ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (domain.ImportSummary, error)
+	ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error)
 }
 
 type service struct {
@@ -54,37 +55,47 @@ func New(repos domain.Repos, tx domain.TxManager, opts ...Option) Service {
 	return s
 }
 
-func (s *service) SetBudget(ctx context.Context, b domain.Budget) error {
+func (s *service) SetBudget(ctx context.Context, userID int64, b domain.Budget) error {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return err
+	}
 	if err := b.Validate(); err != nil {
 		return err
 	}
-	return s.repos.Budgets.Upsert(ctx, b)
+	return s.repos.Budgets.Upsert(ctx, userID, b)
 }
 
-func (s *service) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	return s.repos.Budgets.List(ctx)
+func (s *service) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	return s.repos.Budgets.List(ctx, userID)
 }
 
 // AddTransaction проверяет правило "сумма по категории + новая сумма <= лимит" и сохраняет расход.
 // Проверка и вставка идут в одной транзакции под блокировкой бюджета категории, поэтому параллельные
 // запросы не могут вместе превысить лимит. Запись расхода - последняя операция внутри транзакции.
-func (s *service) AddTransaction(ctx context.Context, t domain.Transaction) (domain.Transaction, error) {
+func (s *service) AddTransaction(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return domain.Transaction{}, err
+	}
 	if err := t.Validate(); err != nil {
 		return domain.Transaction{}, err
 	}
 	t.Amount = round2(t.Amount)
 	t.Date = dayUTC(t.Date)
+	t.UserID = userID
 
 	var saved domain.Transaction
 	err := s.tx.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
-		b, err := r.Budgets.GetByCategoryForUpdate(ctx, t.Category)
+		b, err := r.Budgets.GetByCategoryForUpdate(ctx, userID, t.Category)
 		switch {
 		case errors.Is(err, domain.ErrNotFound):
 			// у категории нет лимита
 		case err != nil:
 			return fmt.Errorf("lock budget: %w", err)
 		default:
-			spent, err := r.Expenses.SumByCategory(ctx, t.Category)
+			spent, err := r.Expenses.SumByCategory(ctx, userID, t.Category)
 			if err != nil {
 				return fmt.Errorf("check budget: %w", err)
 			}
@@ -94,7 +105,7 @@ func (s *service) AddTransaction(ctx context.Context, t domain.Transaction) (dom
 					domain.ErrBudgetExceeded, t.Category, limit, spent, amount)
 			}
 		}
-		saved, err = r.Expenses.Add(ctx, t)
+		saved, err = r.Expenses.Add(ctx, userID, t)
 		return err
 	})
 	if err != nil {
@@ -103,8 +114,11 @@ func (s *service) AddTransaction(ctx context.Context, t domain.Transaction) (dom
 	return saved, nil
 }
 
-func (s *service) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
-	return s.repos.Expenses.List(ctx)
+func (s *service) ListTransactions(ctx context.Context, userID int64) ([]domain.Transaction, error) {
+	if err := domain.ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	return s.repos.Expenses.List(ctx, userID)
 }
 
 // validateInterval проверяет границы отчёта; её вызывают и сервис, и кеш-декоратор до обращения к Redis.

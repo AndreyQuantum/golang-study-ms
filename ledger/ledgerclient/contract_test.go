@@ -106,47 +106,47 @@ var scenarios = []struct {
 	{
 		name: "budgets are upserted and listed by category",
 		run: func(t *testing.T, svc ledger.Service) any {
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "кино", Limit: 100}))
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 400}))
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 500}))
-			got, err := svc.ListBudgets(bg)
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "кино", Limit: 100}))
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 400}))
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 500}))
+			got, err := svc.ListBudgets(bg, testUser)
 			require.NoError(t, err)
 			return got
 		},
-		want: []ledger.Budget{{Category: "еда", Limit: 500}, {Category: "кино", Limit: 100}},
+		want: []ledger.Budget{{UserID: testUser, Category: "еда", Limit: 500}, {UserID: testUser, Category: "кино", Limit: 100}},
 	},
 	{
 		name: "transaction over budget is rejected",
 		run: func(t *testing.T, svc ledger.Service) any {
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 500}))
-			saved, err := svc.AddTransaction(bg, ledger.Transaction{Amount: 450, Category: "еда", Description: "ланч", Date: day(10)})
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 500}))
+			saved, err := svc.AddTransaction(bg, testUser, ledger.Transaction{Amount: 450, Category: "еда", Description: "ланч", Date: day(10)})
 			require.NoError(t, err)
-			_, errOver := svc.AddTransaction(bg, ledger.Transaction{Amount: 50.01, Category: "еда", Date: day(11)})
-			_, errLimit := svc.AddTransaction(bg, ledger.Transaction{Amount: 50, Category: "еда", Date: day(11)})
-			list, err := svc.ListTransactions(bg)
+			_, errOver := svc.AddTransaction(bg, testUser, ledger.Transaction{Amount: 50.01, Category: "еда", Date: day(11)})
+			_, errLimit := svc.AddTransaction(bg, testUser, ledger.Transaction{Amount: 50, Category: "еда", Date: day(11)})
+			list, err := svc.ListTransactions(bg, testUser)
 			require.NoError(t, err)
 			return []any{saved, classify(errOver), classify(errLimit), list}
 		},
 		want: []any{
-			ledger.Transaction{ID: 1, Amount: 450, Category: "еда", Description: "ланч", Date: day(10)},
+			ledger.Transaction{ID: 1, UserID: testUser, Amount: 450, Category: "еда", Description: "ланч", Date: day(10)},
 			outcome{Kind: "budget_exceeded"},
 			outcome{Kind: "ok"},
 			[]ledger.Transaction{ // репозиторий в памяти отдаёт в порядке вставки (PostgreSQL - новые сверху)
-				{ID: 1, Amount: 450, Category: "еда", Description: "ланч", Date: day(10)},
-				{ID: 2, Amount: 50, Category: "еда", Date: day(11)},
+				{ID: 1, UserID: testUser, Amount: 450, Category: "еда", Description: "ланч", Date: day(10)},
+				{ID: 2, UserID: testUser, Amount: 50, Category: "еда", Date: day(11)},
 			},
 		},
 	},
 	{
 		name: "validation errors keep field and message",
 		run: func(t *testing.T, svc ledger.Service) any {
-			_, e1 := svc.AddTransaction(bg, ledger.Transaction{Amount: -1, Category: "еда", Date: day(10)})
-			_, e2 := svc.AddTransaction(bg, ledger.Transaction{Amount: 1, Category: " ", Date: day(10)})
-			_, e3 := svc.AddTransaction(bg, ledger.Transaction{Amount: 1, Category: "еда"})
-			e4 := svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 0})
-			_, e5 := svc.GetReportSummary(bg, day(30), day(1))
-			_, e6 := svc.GetReportSummary(bg, time.Time{}, day(1))
-			list, err := svc.ListTransactions(bg)
+			_, e1 := svc.AddTransaction(bg, testUser, ledger.Transaction{Amount: -1, Category: "еда", Date: day(10)})
+			_, e2 := svc.AddTransaction(bg, testUser, ledger.Transaction{Amount: 1, Category: " ", Date: day(10)})
+			_, e3 := svc.AddTransaction(bg, testUser, ledger.Transaction{Amount: 1, Category: "еда"})
+			e4 := svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 0})
+			_, e5 := svc.GetReportSummary(bg, testUser, day(30), day(1))
+			_, e6 := svc.GetReportSummary(bg, testUser, time.Time{}, day(1))
+			list, err := svc.ListTransactions(bg, testUser)
 			require.NoError(t, err)
 			return []any{classify(e1), classify(e2), classify(e3), classify(e4), classify(e5), classify(e6), len(list)}
 		},
@@ -163,18 +163,18 @@ var scenarios = []struct {
 	{
 		name: "report with percent of budget",
 		run: func(t *testing.T, svc ledger.Service) any {
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 500}))
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "кино", Limit: 100}))
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 500}))
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "кино", Limit: 100}))
 			for _, tx := range []ledger.Transaction{
 				{Amount: 300.5, Category: "еда", Date: day(1)},
 				{Amount: 149.5, Category: "еда", Date: day(30)},
 				{Amount: 10, Category: "такси", Date: day(12)},
 				{Amount: 99, Category: "такси", Date: time.Date(2025, 10, 1, 0, 0, 0, 0, time.UTC)},
 			} {
-				_, err := svc.AddTransaction(bg, tx)
+				_, err := svc.AddTransaction(bg, testUser, tx)
 				require.NoError(t, err)
 			}
-			got, err := svc.GetReportSummary(bg, day(1), day(30))
+			got, err := svc.GetReportSummary(bg, testUser, day(1), day(30))
 			require.NoError(t, err)
 			return got
 		},
@@ -187,7 +187,7 @@ var scenarios = []struct {
 	{
 		name: "empty report",
 		run: func(t *testing.T, svc ledger.Service) any {
-			got, err := svc.GetReportSummary(bg, day(1), day(30))
+			got, err := svc.GetReportSummary(bg, testUser, day(1), day(30))
 			require.NoError(t, err)
 			return got
 		},
@@ -196,8 +196,8 @@ var scenarios = []struct {
 	{
 		name: "bulk import with partial rejects",
 		run: func(t *testing.T, svc ledger.Service) any {
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 10}))
-			s, err := svc.ImportTransactions(bg, []ledger.Transaction{
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 10}))
+			s, err := svc.ImportTransactions(bg, testUser, []ledger.Transaction{
 				{Amount: 10, Category: "еда", Date: day(10)},
 				{Amount: 1, Category: "еда", Date: day(10)},
 				{Amount: -3, Category: "такси", Date: day(10)},
@@ -215,10 +215,10 @@ var scenarios = []struct {
 	{
 		name: "bulk import limits",
 		run: func(t *testing.T, svc ledger.Service) any {
-			s0, e0 := svc.ImportTransactions(bg, nil, 4)
-			s1, e1 := svc.ImportTransactions(bg, []ledger.Transaction{{Amount: 1, Category: "x", Date: day(1)}}, 0)
-			s2, e2 := svc.ImportTransactions(bg, []ledger.Transaction{{Amount: 1, Category: "x", Date: day(1)}}, 33)
-			s3, e3 := svc.ImportTransactions(bg, make([]ledger.Transaction, ledger.MaxImportItems+1), 4)
+			s0, e0 := svc.ImportTransactions(bg, testUser, nil, 4)
+			s1, e1 := svc.ImportTransactions(bg, testUser, []ledger.Transaction{{Amount: 1, Category: "x", Date: day(1)}}, 0)
+			s2, e2 := svc.ImportTransactions(bg, testUser, []ledger.Transaction{{Amount: 1, Category: "x", Date: day(1)}}, 33)
+			s3, e3 := svc.ImportTransactions(bg, testUser, make([]ledger.Transaction, ledger.MaxImportItems+1), 4)
 			return []summaryOutcome{summarize(s0, e0), summarize(s1, e1), summarize(s2, e2), summarize(s3, e3)}
 		},
 		want: []summaryOutcome{
@@ -231,7 +231,7 @@ var scenarios = []struct {
 	{
 		name: "csv import and export",
 		run: func(t *testing.T, svc ledger.Service) any {
-			require.NoError(t, svc.SetBudget(bg, ledger.Budget{Category: "еда", Limit: 10}))
+			require.NoError(t, svc.SetBudget(bg, testUser, ledger.Budget{Category: "еда", Limit: 10}))
 			data := "\xef\xbb\xbfDate, Category ,amount,description,extra\n" +
 				"2025-09-10,еда,10,обед,x\n" +
 				"\n" +
@@ -239,8 +239,8 @@ var scenarios = []struct {
 				"10.09.2025,такси,5,,x\n" +
 				"2025-09-11,такси,abc,,x\n" +
 				"2025-09-12,такси,7,\"вокзал, ночью\",x\n"
-			s, err := svc.ImportTransactionsCSV(bg, []byte(data), 1)
-			exported, expErr := svc.ExportTransactionsCSV(bg)
+			s, err := svc.ImportTransactionsCSV(bg, testUser, []byte(data), 1)
+			exported, expErr := svc.ExportTransactionsCSV(bg, testUser)
 			require.NoError(t, expErr)
 			return []any{summarize(s, err), string(exported)}
 		},
@@ -258,9 +258,9 @@ var scenarios = []struct {
 		run: func(t *testing.T, svc ledger.Service) any {
 			var out []summaryOutcome
 			for _, data := range []string{"", "date,category\n2025-09-10,еда\n", "date,category,amount\n"} {
-				out = append(out, summarize(svc.ImportTransactionsCSV(bg, []byte(data), 1)))
+				out = append(out, summarize(svc.ImportTransactionsCSV(bg, testUser, []byte(data), 1)))
 			}
-			out = append(out, summarize(svc.ImportTransactionsCSV(bg, []byte("date,category,amount\n"), 0)))
+			out = append(out, summarize(svc.ImportTransactionsCSV(bg, testUser, []byte("date,category,amount\n"), 0)))
 			return out
 		},
 		want: []summaryOutcome{
@@ -276,13 +276,13 @@ var scenarios = []struct {
 			ctx, cancel := context.WithCancel(bg)
 			cancel()
 			valid := ledger.Transaction{Amount: 1, Category: "еда", Date: day(1)}
-			_, e1 := svc.AddTransaction(ctx, valid)
-			e2 := svc.SetBudget(ctx, ledger.Budget{Category: "еда", Limit: 1})
-			_, e3 := svc.ListTransactions(ctx)
-			_, e4 := svc.GetReportSummary(ctx, day(1), day(30))
-			s5, e5 := svc.ImportTransactions(ctx, []ledger.Transaction{valid}, 1)
-			s6, e6 := svc.ImportTransactionsCSV(ctx, []byte("date,category,amount\n2025-09-01,еда,1\n"), 1)
-			list, err := svc.ListTransactions(bg)
+			_, e1 := svc.AddTransaction(ctx, testUser, valid)
+			e2 := svc.SetBudget(ctx, testUser, ledger.Budget{Category: "еда", Limit: 1})
+			_, e3 := svc.ListTransactions(ctx, testUser)
+			_, e4 := svc.GetReportSummary(ctx, testUser, day(1), day(30))
+			s5, e5 := svc.ImportTransactions(ctx, testUser, []ledger.Transaction{valid}, 1)
+			s6, e6 := svc.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2025-09-01,еда,1\n"), 1)
+			list, err := svc.ListTransactions(bg, testUser)
 			require.NoError(t, err)
 			return []any{classify(e1), classify(e2), classify(e3), classify(e4), summarize(s5, e5), summarize(s6, e6), len(list)}
 		},

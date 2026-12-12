@@ -57,7 +57,7 @@ func TestServeHealthAndGracefulStop(t *testing.T) {
 	}
 
 	// сервис ledger отвечает через тот же сервер
-	_, err = ledgerv1.NewLedgerServiceClient(conn).ListBudgets(context.Background(), &ledgerv1.ListBudgetsRequest{})
+	_, err = ledgerv1.NewLedgerServiceClient(conn).ListBudgets(context.Background(), &ledgerv1.ListBudgetsRequest{UserId: 1})
 	require.NoError(t, err)
 
 	cancel()

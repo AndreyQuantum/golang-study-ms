@@ -6,6 +6,7 @@ import (
 )
 
 type Budget struct {
+	UserID   int64   `json:"-"` // владелец; в JSON бюджетов не участвует
 	Category string  `json:"category"`
 	Limit    float64 `json:"limit"`
 }

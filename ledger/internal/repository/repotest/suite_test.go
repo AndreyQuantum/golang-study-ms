@@ -18,4 +18,5 @@ func TestSuitesOnMemory(t *testing.T) {
 	t.Run("budgets", func(t *testing.T) { repotest.RunBudgetSuite(t, factory) })
 	t.Run("expenses", func(t *testing.T) { repotest.RunExpenseSuite(t, factory) })
 	t.Run("tx", func(t *testing.T) { repotest.RunTxSuite(t, factory) })
+	t.Run("isolation", func(t *testing.T) { repotest.RunIsolationSuite(t, factory) })
 }

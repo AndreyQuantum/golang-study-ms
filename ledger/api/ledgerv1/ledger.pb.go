@@ -210,8 +210,10 @@ func (x *Transaction) GetDate() string {
 }
 
 type SetBudgetRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Budget        *Budget                `protobuf:"bytes,1,opt,name=budget,proto3" json:"budget,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Budget *Budget                `protobuf:"bytes,1,opt,name=budget,proto3" json:"budget,omitempty"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -253,6 +255,13 @@ func (x *SetBudgetRequest) GetBudget() *Budget {
 	return nil
 }
 
+func (x *SetBudgetRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
+}
+
 type SetBudgetResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -290,7 +299,9 @@ func (*SetBudgetResponse) Descriptor() ([]byte, []int) {
 }
 
 type ListBudgetsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -323,6 +334,13 @@ func (x *ListBudgetsRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ListBudgetsRequest.ProtoReflect.Descriptor instead.
 func (*ListBudgetsRequest) Descriptor() ([]byte, []int) {
 	return file_ledger_v1_ledger_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ListBudgetsRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
 }
 
 type ListBudgetsResponse struct {
@@ -370,8 +388,10 @@ func (x *ListBudgetsResponse) GetBudgets() []*Budget {
 }
 
 type AddTransactionRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Transaction   *Transaction           `protobuf:"bytes,1,opt,name=transaction,proto3" json:"transaction,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Transaction *Transaction           `protobuf:"bytes,1,opt,name=transaction,proto3" json:"transaction,omitempty"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -411,6 +431,13 @@ func (x *AddTransactionRequest) GetTransaction() *Transaction {
 		return x.Transaction
 	}
 	return nil
+}
+
+func (x *AddTransactionRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
 }
 
 type AddTransactionResponse struct {
@@ -458,7 +485,9 @@ func (x *AddTransactionResponse) GetTransaction() *Transaction {
 }
 
 type ListTransactionsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -491,6 +520,13 @@ func (x *ListTransactionsRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ListTransactionsRequest.ProtoReflect.Descriptor instead.
 func (*ListTransactionsRequest) Descriptor() ([]byte, []int) {
 	return file_ledger_v1_ledger_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ListTransactionsRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
 }
 
 type ListTransactionsResponse struct {
@@ -540,8 +576,10 @@ func (x *ListTransactionsResponse) GetTransactions() []*Transaction {
 type GetReportSummaryRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// YYYY-MM-DD; пустая строка - граница не задана (ошибка валидации).
-	From          string `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
-	To            string `protobuf:"bytes,2,opt,name=to,proto3" json:"to,omitempty"`
+	From string `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
+	To   string `protobuf:"bytes,2,opt,name=to,proto3" json:"to,omitempty"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,3,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -588,6 +626,13 @@ func (x *GetReportSummaryRequest) GetTo() string {
 		return x.To
 	}
 	return ""
+}
+
+func (x *GetReportSummaryRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
 }
 
 type CategoryTotal struct {
@@ -884,6 +929,8 @@ type ImportTransactionsRequest struct {
 	// Мягкий дедлайн импорта в миллисекундах (0 - нет). Клиент ставит его чуть меньше своего дедлайна,
 	// чтобы при таймауте успеть получить частичную сводку.
 	SoftTimeoutMs int64 `protobuf:"varint,3,opt,name=soft_timeout_ms,json=softTimeoutMs,proto3" json:"soft_timeout_ms,omitempty"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,4,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -939,6 +986,13 @@ func (x *ImportTransactionsRequest) GetSoftTimeoutMs() int64 {
 	return 0
 }
 
+func (x *ImportTransactionsRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
+}
+
 type ImportTransactionsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Summary       *ImportSummary         `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
@@ -984,7 +1038,9 @@ func (x *ImportTransactionsResponse) GetSummary() *ImportSummary {
 }
 
 type ExportTransactionsCSVRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1017,6 +1073,13 @@ func (x *ExportTransactionsCSVRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ExportTransactionsCSVRequest.ProtoReflect.Descriptor instead.
 func (*ExportTransactionsCSVRequest) Descriptor() ([]byte, []int) {
 	return file_ledger_v1_ledger_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ExportTransactionsCSVRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
+	}
+	return 0
 }
 
 type ExportTransactionsCSVResponse struct {
@@ -1068,6 +1131,8 @@ type ImportTransactionsCSVRequest struct {
 	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
 	Workers       int32                  `protobuf:"varint,2,opt,name=workers,proto3" json:"workers,omitempty"`
 	SoftTimeoutMs int64                  `protobuf:"varint,3,opt,name=soft_timeout_ms,json=softTimeoutMs,proto3" json:"soft_timeout_ms,omitempty"`
+	// Пользователь, чьи данные читаются или меняются; > 0.
+	UserId        int64 `protobuf:"varint,4,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1119,6 +1184,13 @@ func (x *ImportTransactionsCSVRequest) GetWorkers() int32 {
 func (x *ImportTransactionsCSVRequest) GetSoftTimeoutMs() int64 {
 	if x != nil {
 		return x.SoftTimeoutMs
+	}
+	return 0
+}
+
+func (x *ImportTransactionsCSVRequest) GetUserId() int64 {
+	if x != nil {
+		return x.UserId
 	}
 	return 0
 }
@@ -1180,23 +1252,28 @@ const file_ledger_v1_ledger_proto_rawDesc = "" +
 	"\x06amount\x18\x02 \x01(\x01R\x06amount\x12\x1a\n" +
 	"\bcategory\x18\x03 \x01(\tR\bcategory\x12 \n" +
 	"\vdescription\x18\x04 \x01(\tR\vdescription\x12\x12\n" +
-	"\x04date\x18\x05 \x01(\tR\x04date\"=\n" +
+	"\x04date\x18\x05 \x01(\tR\x04date\"V\n" +
 	"\x10SetBudgetRequest\x12)\n" +
-	"\x06budget\x18\x01 \x01(\v2\x11.ledger.v1.BudgetR\x06budget\"\x13\n" +
-	"\x11SetBudgetResponse\"\x14\n" +
-	"\x12ListBudgetsRequest\"B\n" +
+	"\x06budget\x18\x01 \x01(\v2\x11.ledger.v1.BudgetR\x06budget\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\x03R\x06userId\"\x13\n" +
+	"\x11SetBudgetResponse\"-\n" +
+	"\x12ListBudgetsRequest\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\x03R\x06userId\"B\n" +
 	"\x13ListBudgetsResponse\x12+\n" +
-	"\abudgets\x18\x01 \x03(\v2\x11.ledger.v1.BudgetR\abudgets\"Q\n" +
+	"\abudgets\x18\x01 \x03(\v2\x11.ledger.v1.BudgetR\abudgets\"j\n" +
 	"\x15AddTransactionRequest\x128\n" +
-	"\vtransaction\x18\x01 \x01(\v2\x16.ledger.v1.TransactionR\vtransaction\"R\n" +
+	"\vtransaction\x18\x01 \x01(\v2\x16.ledger.v1.TransactionR\vtransaction\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\x03R\x06userId\"R\n" +
 	"\x16AddTransactionResponse\x128\n" +
-	"\vtransaction\x18\x01 \x01(\v2\x16.ledger.v1.TransactionR\vtransaction\"\x19\n" +
-	"\x17ListTransactionsRequest\"V\n" +
+	"\vtransaction\x18\x01 \x01(\v2\x16.ledger.v1.TransactionR\vtransaction\"2\n" +
+	"\x17ListTransactionsRequest\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\x03R\x06userId\"V\n" +
 	"\x18ListTransactionsResponse\x12:\n" +
-	"\ftransactions\x18\x01 \x03(\v2\x16.ledger.v1.TransactionR\ftransactions\"=\n" +
+	"\ftransactions\x18\x01 \x03(\v2\x16.ledger.v1.TransactionR\ftransactions\"V\n" +
 	"\x17GetReportSummaryRequest\x12\x12\n" +
 	"\x04from\x18\x01 \x01(\tR\x04from\x12\x0e\n" +
-	"\x02to\x18\x02 \x01(\tR\x02to\"\xb0\x01\n" +
+	"\x02to\x18\x02 \x01(\tR\x02to\x12\x17\n" +
+	"\auser_id\x18\x03 \x01(\x03R\x06userId\"\xb0\x01\n" +
 	"\rCategoryTotal\x12\x1a\n" +
 	"\bcategory\x18\x01 \x01(\tR\bcategory\x12\x14\n" +
 	"\x05total\x18\x02 \x01(\x01R\x05total\x12\x1b\n" +
@@ -1221,20 +1298,23 @@ const file_ledger_v1_ledger_proto_rawDesc = "" +
 	"\brejected\x18\x02 \x01(\x03R\brejected\x12.\n" +
 	"\x06errors\x18\x03 \x03(\v2\x16.ledger.v1.ImportErrorR\x06errors\x12 \n" +
 	"\vinterrupted\x18\x04 \x01(\bR\vinterrupted\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\"\x99\x01\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xb2\x01\n" +
 	"\x19ImportTransactionsRequest\x12:\n" +
 	"\ftransactions\x18\x01 \x03(\v2\x16.ledger.v1.TransactionR\ftransactions\x12\x18\n" +
 	"\aworkers\x18\x02 \x01(\x05R\aworkers\x12&\n" +
-	"\x0fsoft_timeout_ms\x18\x03 \x01(\x03R\rsoftTimeoutMs\"P\n" +
+	"\x0fsoft_timeout_ms\x18\x03 \x01(\x03R\rsoftTimeoutMs\x12\x17\n" +
+	"\auser_id\x18\x04 \x01(\x03R\x06userId\"P\n" +
 	"\x1aImportTransactionsResponse\x122\n" +
-	"\asummary\x18\x01 \x01(\v2\x18.ledger.v1.ImportSummaryR\asummary\"\x1e\n" +
-	"\x1cExportTransactionsCSVRequest\"3\n" +
+	"\asummary\x18\x01 \x01(\v2\x18.ledger.v1.ImportSummaryR\asummary\"7\n" +
+	"\x1cExportTransactionsCSVRequest\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\x03R\x06userId\"3\n" +
 	"\x1dExportTransactionsCSVResponse\x12\x12\n" +
-	"\x04data\x18\x01 \x01(\fR\x04data\"t\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"\x8d\x01\n" +
 	"\x1cImportTransactionsCSVRequest\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12\x18\n" +
 	"\aworkers\x18\x02 \x01(\x05R\aworkers\x12&\n" +
-	"\x0fsoft_timeout_ms\x18\x03 \x01(\x03R\rsoftTimeoutMs\"S\n" +
+	"\x0fsoft_timeout_ms\x18\x03 \x01(\x03R\rsoftTimeoutMs\x12\x17\n" +
+	"\auser_id\x18\x04 \x01(\x03R\x06userId\"S\n" +
 	"\x1dImportTransactionsCSVResponse\x122\n" +
 	"\asummary\x18\x01 \x01(\v2\x18.ledger.v1.ImportSummaryR\asummary*\x9a\x01\n" +
 	"\x0fImportErrorKind\x12!\n" +
