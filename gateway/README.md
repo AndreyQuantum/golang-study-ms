@@ -105,7 +105,7 @@ Middleware `Timeout(d)` оборачивает все маршруты, вклю
 |--------|-------------------------|-------|--------------------------------------------------|-------|
 | `GET`  | `/ping`                 | нет   | liveness: `{"message":"pong"}`                   | 200   |
 | `GET`  | `/ready`                | нет   | readiness: ledger и auth отвечают на `grpc.health.v1` | 200, иначе 503 |
-| `GET`  | `/swagger/`             | нет   | Swagger UI (`/swagger` - редирект 301 сюда)      | 200   |
+| `GET`  | `/swagger/`             | нет   | Swagger UI (`/swagger` - 301, `/` - 302 сюда)    | 200   |
 | `GET`  | `/swagger/openapi.yaml` | нет   | спецификация OpenAPI 3.0, `application/yaml`    | 200   |
 | `POST` | `/api/auth/register`    | нет   | регистрация `{"email","password"}` -> `{"id","email"}` | 201 |
 | `POST` | `/api/auth/login`       | нет   | вход -> `{"access_token","token_type","expires_in"}` | 200 |
@@ -196,7 +196,7 @@ Email и пароль проверяет сервис Auth (email коррект
 ## Swagger UI
 
 `GET /swagger/` - страница Swagger UI. Статика `swagger-ui-dist` (CSS, бандл и стартовый пресет) встроена в бинарь (`api/swaggerui`, `go:embed`) и отдаётся с `/swagger/<файл>`:
-страница работает без доступа в интернет, внешние CDN не нужны. `GET /swagger` перенаправляет на `/swagger/` (301).
+страница работает без доступа в интернет, внешние CDN не нужны. `GET /swagger` перенаправляет на `/swagger/` (301), корень сайта `GET /` - тоже (302).
 Спецификация встроена в бинарь (`gateway/api/embed.go`, `//go:embed openapi.yaml`, переменная `api.OpenAPISpec`) и отдаётся на `GET /swagger/openapi.yaml`
 (`application/yaml; charset=utf-8`). Оба маршрута публичные. Чтобы вызывать защищённые методы из UI: выполнить `POST /api/auth/login`, нажать **Authorize**
 и вставить `access_token` (без слова `Bearer`). Тест `internal/api/openapi_test.go` сверяет спецификацию с роутером: набор путей и методов, публичность и 401,

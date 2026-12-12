@@ -84,6 +84,7 @@ func TestOpenAPIPathsMatchRouter(t *testing.T) {
 		}
 	}
 	routes := routeSet(t, newAuthRouter(&fakeService{}, &fakeAuthClient{}))
+	delete(routes, "GET /") // редирект на /swagger/
 	delete(routes, "GET /swagger")
 	delete(routes, "GET /swagger/{file}") // встроенная статика Swagger UI
 	assert.Equal(t, routes, documented)

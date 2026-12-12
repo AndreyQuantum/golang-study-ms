@@ -96,7 +96,7 @@ paths:
       description: |
         HTML-страница Swagger UI с этой спецификацией. Статика swagger-ui-dist встроена в бинарь gateway и отдаётся
         с `/swagger/<файл>`, внешние CDN не нужны.
-        `GET /swagger` перенаправляет сюда (301).
+        `GET /swagger` перенаправляет сюда (301), корень сайта `GET /` - тоже (302).
       operationId: swaggerUI
       security: []
       responses:

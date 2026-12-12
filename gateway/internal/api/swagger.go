@@ -73,6 +73,13 @@ func swaggerRedirect(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/swagger/", http.StatusMovedPermanently)
 }
 
+// rootRedirect отправляет GET / на Swagger UI. 302, а не 301: корень может получить свою страницу, а браузеры
+// запоминают постоянные редиректы.
+func rootRedirect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Del("Content-Type")
+	http.Redirect(w, r, "/swagger/", http.StatusFound)
+}
+
 func writeRaw(w http.ResponseWriter, contentType string, body []byte) {
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(http.StatusOK)

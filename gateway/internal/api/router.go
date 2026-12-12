@@ -78,6 +78,8 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	// /ready - readiness: проверяет ledger и auth (WithReadiness); /ping остаётся liveness.
 	r.Get("/ready", ready(cfg.readiness))
 
+	// Корень сайта ведёт на документацию API: открывший адрес в браузере сразу видит Swagger UI.
+	r.Get("/", rootRedirect)
 	r.Get("/swagger", swaggerRedirect)
 	r.Get("/swagger/", swaggerUI)
 	r.Get("/swagger/openapi.yaml", swaggerSpec)

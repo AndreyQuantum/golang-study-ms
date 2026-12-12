@@ -54,6 +54,13 @@ func TestSwaggerRoutes(t *testing.T) {
 		assert.NotContains(t, rec.Header().Get("Content-Type"), "json")
 	})
 
+	t.Run("root redirect", func(t *testing.T) {
+		rec := do(t, &fakeService{}, http.MethodGet, "/", "")
+		require.Equal(t, http.StatusFound, rec.Code)
+		assert.Equal(t, "/swagger/", rec.Header().Get("Location"))
+		assert.NotContains(t, rec.Header().Get("Content-Type"), "json")
+	})
+
 	t.Run("unknown file", func(t *testing.T) {
 		requireErrorBody(t, do(t, &fakeService{}, http.MethodGet, "/swagger/nope.js", ""), http.StatusNotFound)
 	})
