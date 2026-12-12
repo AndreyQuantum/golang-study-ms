@@ -717,7 +717,12 @@ function buildReport_() {
   }
 
   sheet.getRange(REPORT.builtAtCell).setValue(new Date()).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  // Подсказка в C1 длинная: без неё ширина колонки «Бюджет» подбирается по данным, затем подсказка возвращается.
+  const hint = sheet.getRange('C1');
+  const hintValue = hint.getValue();
+  hint.clearContent();
   sheet.autoResizeColumns(1, REPORT.headers.length);
+  if (hintValue !== '') hint.setValue(hintValue);
   toast_('Отчёт построен: ' + categories.length + ' категорий, всего ' + report.total + '.');
 }
 
