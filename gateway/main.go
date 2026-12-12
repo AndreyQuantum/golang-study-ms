@@ -3,7 +3,7 @@
 // Gateway не подключается к PostgreSQL и Redis: данные обслуживает ledger (LEDGER_ADDR, ledgerclient.New - тот же
 // интерфейс ledger.Service, что и в процессе), регистрацию и вход - auth (AUTH_ADDR). JWT проверяется локально
 // общим секретом JWT_SECRET. Соединения gRPC ленивые: gateway стартует и без запущенных сервисов, а запросы к
-// недоступному сервису получают 503. SIGINT/SIGTERM останавливают HTTP-сервер штатно (Shutdown) и закрывают соединения.
+// недоступному сервису получают 503 (соединение пробуется не дольше секунды, см. dialOptions), а GET /ready проверяет оба сервиса. SIGINT/SIGTERM останавливают HTTP-сервер штатно (Shutdown) и закрывают соединения.
 package main
 
 import (
@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/AndreyQuantum/golang-study-ms/auth/api/authv1"
 	"github.com/AndreyQuantum/golang-study-ms/gateway/internal/api"
@@ -97,12 +96,11 @@ func requestTimeoutFromEnv(raw string) (time.Duration, error) {
 
 // newHandler открывает (лениво) соединения gRPC с ledger и auth и собирает роутер. closeFn закрывает соединения.
 func newHandler(cfg config) (http.Handler, func() error, error) {
-	creds := grpc.WithTransportCredentials(insecure.NewCredentials())
-	ledgerConn, err := grpc.NewClient(cfg.LedgerAddr, creds)
+	ledgerConn, err := grpc.NewClient(cfg.LedgerAddr, dialOptions()...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ledger client %s: %w", cfg.LedgerAddr, err)
 	}
-	authConn, err := grpc.NewClient(cfg.AuthAddr, creds)
+	authConn, err := grpc.NewClient(cfg.AuthAddr, dialOptions()...)
 	if err != nil {
 		_ = ledgerConn.Close()
 		return nil, nil, fmt.Errorf("auth client %s: %w", cfg.AuthAddr, err)
@@ -110,6 +108,10 @@ func newHandler(cfg config) (http.Handler, func() error, error) {
 	h := api.NewRouter(ledgerclient.New(ledgerConn),
 		api.WithTimeout(cfg.RequestTimeout),
 		api.WithAuth(authv1.NewAuthServiceClient(authConn), cfg.JWTSecret),
+		api.WithReadiness(
+			api.ReadinessCheck{Name: "ledger", Check: healthCheck(ledgerConn)},
+			api.ReadinessCheck{Name: "auth", Check: healthCheck(authConn)},
+		),
 	)
 	closeFn := func() error { return errors.Join(ledgerConn.Close(), authConn.Close()) }
 	return h, closeFn, nil
@@ -121,6 +123,9 @@ func main() {
 		log.Fatalf("invalid config: %v", err)
 	}
 	log.Printf("gateway config: %s", cfg)
+	if w := secretWarning(cfg.JWTSecret); w != "" {
+		log.Print(w)
+	}
 
 	handler, closeFn, err := newHandler(cfg)
 	if err != nil {

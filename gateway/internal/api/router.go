@@ -18,6 +18,7 @@ type routerConfig struct {
 	authOn     bool // задана WithAuth
 	authClient authv1.AuthServiceClient
 	jwtSecret  []byte
+	readiness  []ReadinessCheck
 }
 
 // RouterOption настраивает NewRouter.
@@ -48,7 +49,7 @@ func WithAuth(client authv1.AuthServiceClient, jwtSecret []byte) RouterOption {
 }
 
 // NewRouter собирает HTTP API поверх ledger.Service. Обработчики данных берут пользователя из UserFromContext и передают
-// его id в сервис: данные разных пользователей изолированы. Публичны всегда /ping и /swagger/*; с WithAuth публичны ещё
+// его id в сервис: данные разных пользователей изолированы. Публичны всегда /ping, /ready и /swagger/*; с WithAuth публичны ещё
 // /api/auth/register и /api/auth/login, а остальные /api/* требуют заголовок Authorization: Bearer <jwt>.
 func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	cfg := routerConfig{timeout: DefaultRequestTimeout}
@@ -73,6 +74,9 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	r.Get("/ping", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"message": "pong"})
 	})
+
+	// /ready - readiness: проверяет ledger и auth (WithReadiness); /ping остаётся liveness.
+	r.Get("/ready", ready(cfg.readiness))
 
 	r.Get("/swagger", swaggerRedirect)
 	r.Get("/swagger/", swaggerUI)
