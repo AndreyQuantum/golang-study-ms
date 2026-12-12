@@ -17,6 +17,27 @@ import (
 
 const jsonCT = "application/json; charset=utf-8"
 
+// testUserID - пользователь, от имени которого тестовый роутер вызывает сервис.
+const testUserID int64 = 1
+
+// withUser подставляет в контекст запроса пользователя так же, как RequireJWT после проверки токена.
+func withUser(id int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), userCtxKey{}, User{ID: id, Email: "test@example.com"})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// testRouter - NewRouter без проверки JWT, но с пользователем testUserID в контексте каждого запроса.
+func testRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
+	return testRouterFor(testUserID, svc, opts...)
+}
+
+// testRouterFor - то же для произвольного пользователя (тесты изоляции).
+func testRouterFor(id int64, svc ledger.Service, opts ...RouterOption) http.Handler {
+	return withUser(id, NewRouter(svc, opts...))
+}
+
 func newService(t *testing.T) ledger.Service {
 	t.Helper()
 	return ledgertest.NewInMemory()
@@ -31,7 +52,7 @@ func do(t *testing.T, svc ledger.Service, method, path, body string) *httptest.R
 		req = httptest.NewRequest(method, path, strings.NewReader(body))
 	}
 	rec := httptest.NewRecorder()
-	NewRouter(svc).ServeHTTP(rec, req)
+	testRouter(svc).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -52,7 +73,7 @@ func requireErrorBody(t *testing.T, rec *httptest.ResponseRecorder, status int) 
 
 func mustTransactions(t *testing.T, svc ledger.Service) []ledger.Transaction {
 	t.Helper()
-	got, err := svc.ListTransactions(context.Background())
+	got, err := svc.ListTransactions(context.Background(), testUserID)
 	require.NoError(t, err)
 	return got
 }

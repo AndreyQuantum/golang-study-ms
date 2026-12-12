@@ -254,11 +254,11 @@ Gateway стартует и без ledger и auth (gRPC-соединения л�
 grpcurl -plaintext localhost:50051 list
 grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 # {"status": "SERVING"}
-grpcurl -plaintext -d '{"budget":{"category":"еда","limit":500}}' localhost:50051 ledger.v1.LedgerService/SetBudget
-grpcurl -plaintext -d '{"transaction":{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}}' \
+grpcurl -plaintext -d '{"user_id":1,"budget":{"category":"еда","limit":500}}' localhost:50051 ledger.v1.LedgerService/SetBudget
+grpcurl -plaintext -d '{"user_id":1,"transaction":{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}}' \
   localhost:50051 ledger.v1.LedgerService/AddTransaction
 # {"transaction": {"id": "1", "amount": 450, "category": "еда", "description": "ланч", "date": "2025-09-10"}}
-grpcurl -plaintext -d '{"transaction":{"amount":100,"category":"еда","date":"2025-09-11"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
+grpcurl -plaintext -d '{"user_id":1,"transaction":{"amount":100,"category":"еда","date":"2025-09-11"}}' localhost:50051 ledger.v1.LedgerService/AddTransaction
 # ERROR: Code: FailedPrecondition  Message: budget exceeded
 grpcurl -plaintext -d '{"from":"2025-09-01","to":"2025-09-30"}' localhost:50051 ledger.v1.LedgerService/GetReportSummary
 # {"from": "2025-09-01", "to": "2025-09-30", "total": 450, "categories": [{"category": "еда", "total": 450, "budget": 500, "percentOfBudget": 90}]}
@@ -284,9 +284,9 @@ grpcurl -plaintext -d '{"email":"demo@example.com","password":"secret123"}' loca
 идут в одной транзакции БД под `SELECT ... FOR UPDATE` строки бюджета, поэтому параллельные запросы не превышают лимит вместе. Деньги сравниваются
 в целых центах (`domain.Money`). Категория без бюджета не ограничена.
 
-**Кеш (Redis).** Отчёт кешируется под ключом `report:summary:<from>:<to>` на 30 секунд, список бюджетов - под `budgets:all`. В логе ledger:
-`cache miss report:summary:2025-09-01:2025-09-30` при первом запросе, `cache hit ...` при повторном. После успешных `AddTransaction`, `SetBudget` и импорта
-(bulk и CSV) с принятыми элементами все ключи `report:summary:*` удаляются обходом `SCAN` + `DEL` (без блокирующего `KEYS`), после `SetBudget` - и `budgets:all`.
+**Кеш (Redis).** Отчёт кешируется под ключом `report:summary:<user>:<from>:<to>` на 30 секунд, список бюджетов - под `budgets:<user>`. В логе ledger:
+`cache miss report:summary:1:2025-09-01:2025-09-30` при первом запросе, `cache hit ...` при повторном. После успешных `AddTransaction`, `SetBudget` и импорта
+(bulk и CSV) с принятыми элементами все ключи отчётов этого пользователя `report:summary:<user>:*` удаляются обходом `SCAN` + `DEL` (без блокирующего `KEYS`), после `SetBudget` - и `budgets:<user>`.
 Ошибки Redis только логируются: запрос выполняется напрямую через PostgreSQL.
 
 **Конкурентный отчёт.** Без кеша: список категорий с тратами за период, затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных

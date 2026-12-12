@@ -66,27 +66,27 @@ func (f *fakeService) lastCtx() context.Context {
 	return f.gotCtx
 }
 
-func (f *fakeService) SetBudget(ctx context.Context, _ ledger.Budget) error {
+func (f *fakeService) SetBudget(ctx context.Context, userID int64, _ ledger.Budget) error {
 	return f.record(ctx)
 }
 
-func (f *fakeService) ListBudgets(ctx context.Context) ([]ledger.Budget, error) {
+func (f *fakeService) ListBudgets(ctx context.Context, userID int64) ([]ledger.Budget, error) {
 	return []ledger.Budget{}, f.record(ctx)
 }
 
-func (f *fakeService) AddTransaction(ctx context.Context, tx ledger.Transaction) (ledger.Transaction, error) {
+func (f *fakeService) AddTransaction(ctx context.Context, userID int64, tx ledger.Transaction) (ledger.Transaction, error) {
 	return tx, f.record(ctx)
 }
 
-func (f *fakeService) ListTransactions(ctx context.Context) ([]ledger.Transaction, error) {
+func (f *fakeService) ListTransactions(ctx context.Context, userID int64) ([]ledger.Transaction, error) {
 	return []ledger.Transaction{}, f.record(ctx)
 }
 
-func (f *fakeService) GetReportSummary(ctx context.Context, _, _ time.Time) (ledger.ReportSummary, error) {
+func (f *fakeService) GetReportSummary(ctx context.Context, userID int64, _, _ time.Time) (ledger.ReportSummary, error) {
 	return ledger.ReportSummary{}, f.record(ctx)
 }
 
-func (f *fakeService) ImportTransactions(ctx context.Context, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
+func (f *fakeService) ImportTransactions(ctx context.Context, userID int64, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
 	f.mu.Lock()
 	f.importWorkers = workers
 	f.importInput = txs
@@ -98,7 +98,7 @@ func (f *fakeService) ImportTransactions(ctx context.Context, txs []ledger.Trans
 	return summary, f.record(ctx)
 }
 
-func (f *fakeService) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
+func (f *fakeService) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byte, error) {
 	f.mu.Lock()
 	data := f.exportCSV
 	f.mu.Unlock()
@@ -108,7 +108,7 @@ func (f *fakeService) ExportTransactionsCSV(ctx context.Context) ([]byte, error)
 	return data, f.record(ctx)
 }
 
-func (f *fakeService) ImportTransactionsCSV(ctx context.Context, data []byte, workers int) (ledger.ImportSummary, error) {
+func (f *fakeService) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (ledger.ImportSummary, error) {
 	f.mu.Lock()
 	f.csvWorkers = workers
 	f.csvInput = data
@@ -194,7 +194,7 @@ func TestRequestContextReachesService(t *testing.T) {
 			req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, "marker"))
 
 			rec := httptest.NewRecorder()
-			NewRouter(svc).ServeHTTP(rec, req)
+			testRouter(svc).ServeHTTP(rec, req)
 			require.Less(t, rec.Code, 500, rec.Body.String())
 
 			require.Equal(t, 1, svc.callCount())
@@ -243,7 +243,7 @@ func TestExpiredContextMapsToGatewayTimeout(t *testing.T) {
 			cancel()
 			req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body)).WithContext(ctx)
 			rec := httptest.NewRecorder()
-			NewRouter(svc).ServeHTTP(rec, req)
+			testRouter(svc).ServeHTTP(rec, req)
 			requireJSON(t, rec, http.StatusGatewayTimeout)
 			assert.JSONEq(t, `{"error":"request timeout"}`, rec.Body.String())
 
@@ -285,4 +285,54 @@ func TestLedgerUnavailableMapsToServiceUnavailable(t *testing.T) {
 			})
 		}
 	}
+}
+
+// userSpyService запоминает, с каким userID вызван каждый метод ("Метод:userID").
+type userSpyService struct {
+	fakeService
+	calls []string
+}
+
+func (s *userSpyService) rec(name string, userID int64) {
+	s.calls = append(s.calls, fmt.Sprintf("%s:%d", name, userID))
+}
+
+func (s *userSpyService) SetBudget(_ context.Context, userID int64, _ ledger.Budget) error {
+	s.rec("SetBudget", userID)
+	return nil
+}
+
+func (s *userSpyService) ListBudgets(_ context.Context, userID int64) ([]ledger.Budget, error) {
+	s.rec("ListBudgets", userID)
+	return []ledger.Budget{}, nil
+}
+
+func (s *userSpyService) AddTransaction(_ context.Context, userID int64, tx ledger.Transaction) (ledger.Transaction, error) {
+	s.rec("AddTransaction", userID)
+	return tx, nil
+}
+
+func (s *userSpyService) ListTransactions(_ context.Context, userID int64) ([]ledger.Transaction, error) {
+	s.rec("ListTransactions", userID)
+	return []ledger.Transaction{}, nil
+}
+
+func (s *userSpyService) GetReportSummary(_ context.Context, userID int64, _, _ time.Time) (ledger.ReportSummary, error) {
+	s.rec("GetReportSummary", userID)
+	return ledger.ReportSummary{Categories: []ledger.CategoryTotal{}}, nil
+}
+
+func (s *userSpyService) ImportTransactions(_ context.Context, userID int64, _ []ledger.Transaction, _ int) (ledger.ImportSummary, error) {
+	s.rec("ImportTransactions", userID)
+	return ledger.ImportSummary{Errors: []ledger.ImportError{}}, nil
+}
+
+func (s *userSpyService) ExportTransactionsCSV(_ context.Context, userID int64) ([]byte, error) {
+	s.rec("ExportTransactionsCSV", userID)
+	return []byte("id,date,category,amount,description\n"), nil
+}
+
+func (s *userSpyService) ImportTransactionsCSV(_ context.Context, userID int64, _ []byte, _ int) (ledger.ImportSummary, error) {
+	s.rec("ImportTransactionsCSV", userID)
+	return ledger.ImportSummary{Errors: []ledger.ImportError{}}, nil
 }

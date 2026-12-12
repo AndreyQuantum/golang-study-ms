@@ -71,7 +71,7 @@ func TestBulkAllAccepted(t *testing.T) {
 
 func TestBulkPartialWithBudget(t *testing.T) {
 	svc := newService(t)
-	require.NoError(t, svc.SetBudget(t.Context(), ledger.Budget{Category: "еда", Limit: 25}))
+	require.NoError(t, svc.SetBudget(t.Context(), testUserID, ledger.Budget{Category: "еда", Limit: 25}))
 	rec := do(t, svc, http.MethodPost, bulkPath+"?workers=1", bulkBody(
 		item("10", "еда", "2026-10-01"), item("10", "еда", "2026-10-01"),
 		item("10", "еда", "2026-10-01"), item("10", "еда", "2026-10-01")))
@@ -231,7 +231,7 @@ func TestBulkTimeoutKeepsConversionRejections(t *testing.T) {
 // blockingImport - ledger.Service, чей ImportTransactions ждёт отмены ctx и возвращает ctx-ошибку.
 type blockingImport struct{ ledger.Service }
 
-func (blockingImport) ImportTransactions(ctx context.Context, _ []ledger.Transaction, _ int) (ledger.ImportSummary, error) {
+func (blockingImport) ImportTransactions(ctx context.Context, _ int64, _ []ledger.Transaction, _ int) (ledger.ImportSummary, error) {
 	<-ctx.Done()
 	return ledger.ImportSummary{Errors: []ledger.ImportError{}}, fmt.Errorf("import interrupted: %w", ctx.Err())
 }
@@ -240,7 +240,7 @@ func TestBulkTimeoutWithRealRouterTimeout(t *testing.T) {
 	captureLog(t)
 	req := httptest.NewRequest(http.MethodPost, bulkPath, strings.NewReader(bulkBody(item("1", "еда", "2026-10-01"))))
 	rec := httptest.NewRecorder()
-	NewRouter(blockingImport{newService(t)}, WithTimeout(50*time.Millisecond)).ServeHTTP(rec, req)
+	testRouter(blockingImport{newService(t)}, WithTimeout(50*time.Millisecond)).ServeHTTP(rec, req)
 	requireJSON(t, rec, http.StatusGatewayTimeout)
 	var resp BulkImportTimeoutResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
@@ -255,7 +255,7 @@ func TestBulkExpiredRequestContextMapsTo504(t *testing.T) {
 	cancel()
 	req := httptest.NewRequest(http.MethodPost, bulkPath, strings.NewReader(`[]`)).WithContext(ctx)
 	rec := httptest.NewRecorder()
-	NewRouter(svc).ServeHTTP(rec, req)
+	testRouter(svc).ServeHTTP(rec, req)
 	requireJSON(t, rec, http.StatusGatewayTimeout)
 	assert.Contains(t, rec.Body.String(), `"error":"request timeout"`)
 	assert.Contains(t, rec.Body.String(), `"errors":[]`)

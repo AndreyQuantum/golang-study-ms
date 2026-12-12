@@ -30,7 +30,7 @@ func doCSV(t *testing.T, svc ledger.Service, path, contentType, body string) *ht
 		req.Header.Set("Content-Type", contentType)
 	}
 	rec := httptest.NewRecorder()
-	NewRouter(svc).ServeHTTP(rec, req)
+	testRouter(svc).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -48,7 +48,7 @@ func TestExportCSV(t *testing.T) {
 	assert.Equal(t, csvCT, rec.Header().Get("Content-Type"))
 	assert.Equal(t, `attachment; filename="transactions.csv"`, rec.Header().Get("Content-Disposition"))
 	// тело - ровно то, что отдал сервис (порядок строк задаёт ledger)
-	want, err := svc.ExportTransactionsCSV(t.Context())
+	want, err := svc.ExportTransactionsCSV(t.Context(), testUserID)
 	require.NoError(t, err)
 	assert.Equal(t, string(want), rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "id,date,category,amount,description\n")
@@ -139,7 +139,7 @@ func TestImportCSVRealService(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := newService(t)
 			for _, b := range tt.budgets {
-				require.NoError(t, svc.SetBudget(t.Context(), b))
+				require.NoError(t, svc.SetBudget(t.Context(), testUserID, b))
 			}
 			rec := doCSV(t, svc, tt.path, "text/csv", tt.body)
 			requireJSON(t, rec, http.StatusOK)
@@ -294,7 +294,7 @@ func TestImportCSVExpiredRequestContextMapsTo504(t *testing.T) {
 	cancel()
 	req := httptest.NewRequest(http.MethodPost, importPath, strings.NewReader("date,category,amount\n")).WithContext(ctx)
 	rec := httptest.NewRecorder()
-	NewRouter(svc).ServeHTTP(rec, req)
+	testRouter(svc).ServeHTTP(rec, req)
 	requireJSON(t, rec, http.StatusGatewayTimeout)
 	assert.JSONEq(t, `{"error":"request timeout","accepted":0,"rejected":0,"errors":[]}`, rec.Body.String())
 }
@@ -302,7 +302,7 @@ func TestImportCSVExpiredRequestContextMapsTo504(t *testing.T) {
 // blockingCSVImport - ledger.Service, чей ImportTransactionsCSV ждёт отмены ctx и возвращает частичную сводку.
 type blockingCSVImport struct{ ledger.Service }
 
-func (blockingCSVImport) ImportTransactionsCSV(ctx context.Context, _ []byte, _ int) (ledger.ImportSummary, error) {
+func (blockingCSVImport) ImportTransactionsCSV(ctx context.Context, _ int64, _ []byte, _ int) (ledger.ImportSummary, error) {
 	<-ctx.Done()
 	return ledger.ImportSummary{Accepted: 1, Rejected: 1, Errors: []ledger.ImportError{{Index: 3, Err: ledger.ErrBudgetExceeded}}},
 		fmt.Errorf("csv import: %w", ctx.Err())
@@ -312,7 +312,7 @@ func TestImportCSVTimeoutWithRealRouterTimeout(t *testing.T) {
 	captureLog(t)
 	req := httptest.NewRequest(http.MethodPost, importPath, strings.NewReader("date,category,amount\n2025-09-02,еда,1\n"))
 	rec := httptest.NewRecorder()
-	NewRouter(blockingCSVImport{newService(t)}, WithTimeout(30*time.Millisecond)).ServeHTTP(rec, req)
+	testRouter(blockingCSVImport{newService(t)}, WithTimeout(30*time.Millisecond)).ServeHTTP(rec, req)
 	requireJSON(t, rec, http.StatusGatewayTimeout)
 	assert.JSONEq(t, `{"error":"request timeout","accepted":1,"rejected":1,"errors":[{"line":3,"error":"budget exceeded"}]}`, rec.Body.String())
 }

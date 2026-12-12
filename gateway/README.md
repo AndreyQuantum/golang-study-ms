@@ -132,7 +132,7 @@ Email и пароль проверяет сервис Auth (email коррект
 локально функцией `token.Verify(secret, raw, time.Now())` из `auth/token` (HS256, `iss` = `cashapp-auth`, срок `exp`), сервис Auth на каждый запрос не вызывается.
 Секрет - тот же `JWT_SECRET`, что у сервиса Auth. Нет заголовка, другая схема, мусор, чужая подпись, просроченный токен - 401
 `{"error":"missing or invalid token"}` и заголовок `WWW-Authenticate: Bearer`; причина наружу не отдаётся, сервис ledger не вызывается.
-Проверенный пользователь лежит в контексте запроса: `api.UserFromContext(ctx) (api.User{ID, Email}, bool)`, и попадает в строку лога:
+Проверенный пользователь лежит в контексте запроса, и его id обработчики данных передают в ledger (каждый видит только свои бюджеты и транзакции; без пользователя в контексте - 401): `api.UserFromContext(ctx) (api.User{ID, Email}, bool)`, и попадает в строку лога:
 `GET /api/budgets 200 1.2ms user=42`. Публичны всегда `/ping` и `/swagger/*`, с `WithAuth` - ещё `/api/auth/register` и `/api/auth/login`.
 
 ## Отчёт
@@ -222,7 +222,7 @@ curl -o transactions.csv http://localhost:8080/api/transactions/export.csv -H "A
 curl http://localhost:8080/swagger/openapi.yaml
 ```
 
-Второй запрос отчёта подряд берётся из Redis: в логе ledger видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger сбрасывает все ключи `report:summary:*`, и следующий запрос снова считается.
+Второй запрос отчёта подряд берётся из Redis: в логе ledger видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger сбрасывает ключи отчётов этого пользователя (`report:summary:<user>:*`), и следующий запрос снова считается.
 
 ## Тесты
 

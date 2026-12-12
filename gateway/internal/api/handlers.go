@@ -16,7 +16,23 @@ func NewHandler(svc ledger.Service) *Handler {
 	return &Handler{svc: svc}
 }
 
+// requireUser возвращает id пользователя, которого RequireJWT положил в контекст. Данные в ledger принадлежат
+// пользователю, поэтому без него (запрос не прошёл проверку токена, роутер собран без WithAuth) обработчик
+// отвечает 401 и в сервис не обращается.
+func requireUser(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	u, ok := UserFromContext(r.Context())
+	if !ok || u.ID <= 0 {
+		unauthorized(w)
+		return 0, false
+	}
+	return u.ID, true
+}
+
 func (h *Handler) createTransaction(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	var req CreateTransactionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -32,7 +48,7 @@ func (h *Handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, err := h.svc.AddTransaction(r.Context(), tx)
+	saved, err := h.svc.AddTransaction(r.Context(), userID, tx)
 	if err != nil {
 		writeServiceError(w, r, "add transaction", err)
 		return
@@ -41,7 +57,11 @@ func (h *Handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listTransactions(w http.ResponseWriter, r *http.Request) {
-	txs, err := h.svc.ListTransactions(r.Context())
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	txs, err := h.svc.ListTransactions(r.Context(), userID)
 	if err != nil {
 		writeServiceError(w, r, "list transactions", err)
 		return
@@ -50,6 +70,10 @@ func (h *Handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) createBudget(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	var req CreateBudgetRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -61,7 +85,7 @@ func (h *Handler) createBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.svc.SetBudget(r.Context(), b); err != nil {
+	if err := h.svc.SetBudget(r.Context(), userID, b); err != nil {
 		writeServiceError(w, r, "set budget", err)
 		return
 	}
@@ -69,7 +93,11 @@ func (h *Handler) createBudget(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listBudgets(w http.ResponseWriter, r *http.Request) {
-	budgets, err := h.svc.ListBudgets(r.Context())
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	budgets, err := h.svc.ListBudgets(r.Context(), userID)
 	if err != nil {
 		writeServiceError(w, r, "list budgets", err)
 		return
@@ -90,6 +118,10 @@ func parseDateParam(r *http.Request, name string) (time.Time, error) {
 }
 
 func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	from, err := parseDateParam(r, "from")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -101,7 +133,7 @@ func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	report, err := h.svc.GetReportSummary(r.Context(), from, to)
+	report, err := h.svc.GetReportSummary(r.Context(), userID, from, to)
 	if err != nil {
 		writeServiceError(w, r, "report summary", err)
 		return

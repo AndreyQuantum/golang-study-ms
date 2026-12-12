@@ -170,10 +170,26 @@ func TestAuthRouteMethods(t *testing.T) {
 	}
 }
 
-// Без WithAuth (как в старых тестах NewRouter(svc)) маршрутов /api/auth нет и токен не проверяется.
+// Без WithAuth маршрутов /api/auth нет и токен не проверяется, но и пользователя в контексте нет: данные в ledger
+// принадлежат пользователю, поэтому защищённые обработчики отвечают 401 и в сервис не обращаются.
 func TestWithoutAuthOption(t *testing.T) {
-	h := NewRouter(&fakeService{})
+	svc := &fakeService{}
+	h := NewRouter(svc)
 	requireErrorBody(t, doWith(t, h, http.MethodPost, loginPath, credsBody, ""), http.StatusNotFound)
 	requireErrorBody(t, doWith(t, h, http.MethodPost, registerPath, credsBody, ""), http.StatusNotFound)
-	requireJSON(t, doWith(t, h, http.MethodGet, "/api/budgets", "", ""), http.StatusOK)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/budgets"},
+		{http.MethodPost, "/api/budgets"},
+		{http.MethodGet, "/api/transactions"},
+		{http.MethodPost, "/api/transactions"},
+		{http.MethodPost, "/api/transactions/bulk"},
+		{http.MethodPost, "/api/transactions/import"},
+		{http.MethodGet, "/api/transactions/export.csv"},
+		{http.MethodGet, "/api/reports/summary?from=2026-10-01&to=2026-10-31"},
+	} {
+		rec := doWith(t, h, tc.method, tc.path, `{}`, "")
+		e := requireErrorBody(t, rec, http.StatusUnauthorized)
+		assert.Equal(t, "missing or invalid token", e.Error, tc.method+" "+tc.path)
+	}
+	assert.Zero(t, svc.callCount(), "без пользователя сервис не вызывается")
 }

@@ -19,7 +19,11 @@ const (
 // exportCSV - GET /api/transactions/export.csv: все транзакции в CSV, как их отдал сервис.
 // Content-Type выставляется здесь и перекрывает JSON-тип от middleware JSONContentType; ошибки - JSON, как везде.
 func (h *Handler) exportCSV(w http.ResponseWriter, r *http.Request) {
-	data, err := h.svc.ExportTransactionsCSV(r.Context())
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	data, err := h.svc.ExportTransactionsCSV(r.Context(), userID)
 	if err != nil {
 		writeServiceError(w, r, "export csv", err)
 		return
@@ -36,6 +40,10 @@ func (h *Handler) exportCSV(w http.ResponseWriter, r *http.Request) {
 // Пустое тело, слишком большое тело и неверный workers отклоняются до вызова сервиса; ошибки файла
 // (*ledger.ValidationError с Field "file") дают 400 через writeServiceError. Таймаут или отмена - 504 с частичной сводкой.
 func (h *Handler) importCSV(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	workers, err := parseWorkers(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -61,7 +69,7 @@ func (h *Handler) importCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary, err := h.svc.ImportTransactionsCSV(r.Context(), data, workers)
+	summary, err := h.svc.ImportTransactionsCSV(r.Context(), userID, data, workers)
 	if err != nil {
 		if isInterrupted(r, err) {
 			log.Printf("import csv: %v", err)
