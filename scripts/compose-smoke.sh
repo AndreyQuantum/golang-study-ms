@@ -6,12 +6,17 @@
 # KEEP=1 - не сносить стенд в конце. Код выхода: 0 все проверки прошли, 1 есть провалы, 2 не выполнены предусловия.
 set -u
 
+# Git Bash (MSYS) переписывает аргументы, похожие на пути Unix (/app/healthcheck), в пути Windows - отключаем
+export MSYS_NO_PATHCONV=1
+
 cd "$(dirname "$0")/.." || exit 2
 
 P=finalsmoke
 # переменные окружения приоритетнее файла .env, поэтому рабочий .env (если есть) на проверку не влияет
 export DB_PORT=15432 REDIS_PORT=16379 GATEWAY_PORT=18080 LEDGER_PORT=15051 AUTH_PORT=15052
 export REQUEST_TIMEOUT=5s JWT_TTL=1h
+# учетные данные БД и пароль Redis тоже фиксированы: иначе их подтянул бы рабочий .env, а psql ниже ходит как postgres/cashapp
+export POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres POSTGRES_DB=cashapp REDIS_PASSWORD=
 JWT_SECRET=$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export JWT_SECRET
 DC="docker compose -p $P"
@@ -21,6 +26,13 @@ STARTED=0
 TOKEN=""
 TMPBODY=$(mktemp)
 TMPHDR=$(mktemp)
+TMPREQ=$(mktemp)
+# с MSYS_NO_PATHCONV пути /tmp/... не переводятся сами, а curl в Git Bash может быть родным для Windows: даем путь в виде C:/...
+if command -v cygpath >/dev/null 2>&1; then
+  TMPBODY_W=$(cygpath -m "$TMPBODY"); TMPHDR_W=$(cygpath -m "$TMPHDR"); TMPREQ_W=$(cygpath -m "$TMPREQ")
+else
+  TMPBODY_W=$TMPBODY; TMPHDR_W=$TMPHDR; TMPREQ_W=$TMPREQ
+fi
 
 ok()   { echo "ok    $1"; }
 fail() { echo "FAIL  $1"; S=1; }
@@ -30,7 +42,7 @@ cleanup() {
     $DC down -v --remove-orphans --rmi local >/dev/null 2>&1
   fi
 }
-trap 'cleanup; rm -f "$TMPBODY" "$TMPHDR"' EXIT
+trap 'cleanup; rm -f "$TMPBODY" "$TMPHDR" "$TMPREQ"' EXIT
 
 # contains "описание" "подстрока" "фактический вывод"
 contains() {
@@ -42,11 +54,18 @@ contains_re() {
   if printf '%s' "$3" | grep -Eq -- "$2"; then ok "$1"; else fail "$1 (ожидалось /$2/, получено '$3')"; fi
 }
 
+# utf8_file "текст": пишет текст (с кириллицей) в файл UTF-8 и печатает аргумент "@файл" для http. Кириллицу нельзя
+# передавать в curl через argv: на Windows (Git Bash) она уходит в кодовой странице консоли, а не в UTF-8.
+utf8_file() {
+  printf '%s' "$1" > "$TMPREQ"
+  printf '@%s' "$TMPREQ_W"
+}
+
 # http "описание" код метод путь [тело [Content-Type]]; тело "@файл" - из файла. С непустым TOKEN шлёт Authorization.
 # Тело ответа - в BODY, заголовки - в HEADERS.
 http() {
   local desc=$1 want=$2 method=$3 path=$4 body=${5:-} ctype=${6:-application/json} code
-  local args=(-s -o "$TMPBODY" -D "$TMPHDR" -w '%{http_code}' -X "$method" "$BASE$path")
+  local args=(-s -o "$TMPBODY_W" -D "$TMPHDR_W" -w '%{http_code}' -X "$method" "$BASE$path")
   [ -n "$TOKEN" ] && args+=(-H "Authorization: Bearer $TOKEN")
   [ -n "$body" ] && args+=(-H "Content-Type: $ctype" --data-binary "$body")
   code=$(curl "${args[@]}")
@@ -142,7 +161,7 @@ TOKEN=$(printf '%s' "$BODY" | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
 
 echo "== 7. защищённые эндпоинты с токеном"
 http "POST /api/budgets" 201 POST /api/budgets '{"category":"smoke","limit":500}'
-http "POST /api/budgets (кино)" 201 POST /api/budgets '{"category":"кино","limit":100}'
+http "POST /api/budgets (кино)" 201 POST /api/budgets "$(utf8_file '{"category":"кино","limit":100}')"
 http "GET /api/budgets" 200 GET /api/budgets
 contains "бюджеты содержат категорию" '"category":"smoke"' "$BODY"
 http "POST /api/transactions" 201 POST /api/transactions '{"amount":450,"category":"smoke","description":"lunch","date":"2025-09-10"}'
@@ -159,10 +178,10 @@ contains "bulk: отклонён один" '"rejected":1' "$BODY"
 
 echo "== 8. CSV"
 http "POST /api/transactions/import" 200 POST "/api/transactions/import?workers=2" \
-  $'date,category,amount,description\n2025-09-13,такси,10,вокзал\n2025-09-14,такси,-1,\n14.09.2025,такси,5,\n' "text/csv"
+  "$(utf8_file $'date,category,amount,description\n2025-09-13,такси,10,вокзал\n2025-09-14,такси,-1,\n14.09.2025,такси,5,\n')" "text/csv"
 contains "csv: принята одна строка" '"accepted":1' "$BODY"
 contains "csv: ошибки по строкам" '{"line":3,"error":"amount must be positive"},{"line":4,"error":"date must be in YYYY-MM-DD format"}' "$BODY"
-http "импорт CSV без колонки amount" 400 POST /api/transactions/import $'date,category\n2025-09-13,такси\n' "text/csv"
+http "импорт CSV без колонки amount" 400 POST /api/transactions/import "$(utf8_file $'date,category\n2025-09-13,такси\n')" "text/csv"
 if [ -f sheets/examples/transactions.csv ]; then
   http "импорт sheets/examples/transactions.csv" 200 POST /api/transactions/import "@sheets/examples/transactions.csv" "text/csv"
   contains "csv из примера принят" '"rejected":0' "$BODY"

@@ -81,6 +81,7 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	r.Get("/swagger", swaggerRedirect)
 	r.Get("/swagger/", swaggerUI)
 	r.Get("/swagger/openapi.yaml", swaggerSpec)
+	r.Get("/swagger/{file}", swaggerFile)
 
 	r.Route("/api", func(r chi.Router) {
 		if cfg.authOn {

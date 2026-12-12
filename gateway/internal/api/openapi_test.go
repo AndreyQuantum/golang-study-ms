@@ -74,7 +74,7 @@ func errorTexts(r specResponse) []string {
 	return out
 }
 
-// Каждый маршрут роутера (с WithAuth) описан в спецификации и наоборот; /swagger (редирект на /swagger/) не описывается.
+// Каждый маршрут роутера (с WithAuth) описан в спецификации и наоборот; /swagger (редирект на /swagger/) и статика /swagger/{file} не описываются.
 func TestOpenAPIPathsMatchRouter(t *testing.T) {
 	s := loadSpec(t)
 	documented := map[string]bool{}
@@ -85,6 +85,7 @@ func TestOpenAPIPathsMatchRouter(t *testing.T) {
 	}
 	routes := routeSet(t, newAuthRouter(&fakeService{}, &fakeAuthClient{}))
 	delete(routes, "GET /swagger")
+	delete(routes, "GET /swagger/{file}") // встроенная статика Swagger UI
 	assert.Equal(t, routes, documented)
 }
 

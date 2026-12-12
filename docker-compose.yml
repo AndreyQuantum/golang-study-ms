@@ -6,16 +6,17 @@
 services:
   db:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: cashapp
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-cashapp}
     ports:
-      - "${DB_PORT:-5432}:5432"
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d cashapp"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -23,10 +24,15 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
+    # Пустой REDIS_PASSWORD - Redis без пароля, непустой - включается --requirepass.
+    command: ["sh", "-c", "exec redis-server $${REDIS_PASSWORD:+--requirepass \"$$REDIS_PASSWORD\"}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then export REDISCLI_AUTH=\"$$REDIS_PASSWORD\"; fi; redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -37,11 +43,12 @@ services:
       dockerfile: ledger/Dockerfile
     command: ["-migrate"]
     environment:
-      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-cashapp}?sslmode=disable
       REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LEDGER_GRPC_ADDR: ":50051"
     ports:
-      - "${LEDGER_PORT:-50051}:50051"
+      - "127.0.0.1:${LEDGER_PORT:-50051}:50051"
     depends_on:
       db:
         condition: service_healthy
@@ -61,12 +68,12 @@ services:
       dockerfile: auth/Dockerfile
     command: ["-migrate"]
     environment:
-      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-cashapp}?sslmode=disable
       AUTH_GRPC_ADDR: ":50052"
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required - copy .env.example to .env and set a random string of 32+ bytes (openssl rand -hex 32)}
       JWT_TTL: ${JWT_TTL:-24h}
     ports:
-      - "${AUTH_PORT:-50052}:50052"
+      - "127.0.0.1:${AUTH_PORT:-50052}:50052"
     depends_on:
       db:
         condition: service_healthy
@@ -83,7 +90,7 @@ services:
       context: .
       dockerfile: gateway/Dockerfile
     ports:
-      - "${GATEWAY_PORT:-8080}:8080"
+      - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_PORT:-8080}:8080"
     environment:
       LEDGER_ADDR: ledger:50051
       AUTH_ADDR: auth:50052
