@@ -44,8 +44,8 @@ func TestRecoverer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			log.SetOutput(&buf)
 			prev := log.Writer()
+			log.SetOutput(&buf)
 			t.Cleanup(func() { log.SetOutput(prev) })
 
 			rr := httptest.NewRecorder()
