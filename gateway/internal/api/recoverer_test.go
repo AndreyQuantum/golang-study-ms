@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/AndreyQuantum/golang-study-ms/ledger"
 )
 
 func TestRecoverer(t *testing.T) {
@@ -83,4 +86,25 @@ func TestRecovererUnderLoggingLogsStatus500(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	assert.Contains(t, buf.String(), "GET /x 500")
+}
+
+// panicService паникует в ListBudgets; остальные методы не нужны (nil-интерфейс).
+type panicService struct{ ledger.Service }
+
+func (panicService) ListBudgets(context.Context, int64) ([]ledger.Budget, error) { panic("boom") }
+
+// Recoverer подключён в NewRouter внутри Logging: паника сервиса даёт 500 с JSON-ошибкой, а в логе виден статус 500.
+func TestNewRouterRecoversHandlerPanic(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	rr := httptest.NewRecorder()
+	testRouter(panicService{}).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/budgets", nil))
+
+	assert.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.JSONEq(t, `{"error":"internal server error"}`, rr.Body.String())
+	assert.Contains(t, buf.String(), "panic: boom")
+	assert.Contains(t, buf.String(), "GET /api/budgets 500")
 }
