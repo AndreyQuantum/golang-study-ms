@@ -581,7 +581,7 @@ Google-таблица с Apps Script - клиент API (UI проекта): в�
 ## Живая демонстрация для проверки
 
 - Публичный адрес API на VPS: https://go-cashapp.zelentsov.dev (`/ping`, `/ready`, Swagger UI `/swagger/`).
-- Настроенная Google-таблица (просмотр по ссылке): [Cashapp - аналитика личных трат](https://docs.google.com/spreadsheets/d/1FR-KRaI957M_2bIwwMBAu-0fTwpA8M2wwSZyqtRIymw/edit?usp=sharing). Apps Script в ней подключён к API на VPS. Чтобы нажимать пункты меню Cashapp, сделайте копию: Файл → Создать копию (скрипт копируется вместе с таблицей), затем Cashapp → Зарегистрироваться.
+- Настроенная Google-таблица (просмотр по ссылке): [Cashapp - аналитика личных трат](https://docs.google.com/spreadsheets/d/1FR-KRaI957M_2bIwwMBAu-0fTwpA8M2wwSZyqtRIymw/edit?usp=sharing). Apps Script в ней подключён к API на VPS. Чтобы нажимать пункты меню Cashapp, сделайте копию: Файл → Создать копию (скрипт копируется вместе с таблицей), затем Cashapp → Настройки API: `https://go-cashapp.zelentsov.dev` (адрес хранится в свойствах документа и при копировании может не перенестись), затем Cashapp → Зарегистрироваться.
 - Сценарий «внёс бюджеты и траты - отправил - построил отчёт» прогнан в этой таблице на стенде VPS, скриншоты каждого шага - в [docs/demo.md](docs/demo.md#живая-таблица-на-стенде-vps).
 
 ## Демо
