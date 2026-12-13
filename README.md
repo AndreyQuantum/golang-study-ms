@@ -427,6 +427,59 @@ curl -X POST "http://localhost:8080/api/transactions/import?workers=1" -H "Autho
   возвращает 201, отчёт считается из PostgreSQL, ошибки кеша только пишутся в лог. `scripts/compose-smoke.sh` останавливает Redis и проверяет это.
 - **Заглушка `JWT_SECRET`** из `.env.example` не мешает старту, но gateway и auth пишут предупреждение в лог.
 
+## Redis (экзамен «Нереляционные базы данных»)
+
+Кеш подключён в ledger декоратором `service.NewCached` ([ledger/internal/service/cached.go](ledger/internal/service/cached.go)) поверх обычного сервиса; Gateway не менялся.
+
+| Требование задания | Как сделано | Где в коде |
+|--------------------|-------------|------------|
+| Пакет для работы с Redis, официальный клиент | пакет `cache` с методами `Ping`, `GetJSON`, `SetJSON`, `Delete`, `DeleteByPrefix`; клиент `github.com/redis/go-redis/v9`; таймауты операций около 250 мс | `ledger/internal/cache/cache.go` (`New`, `redisOptions`) |
+| Конфигурация из окружения | `REDIS_ADDR` (по умолчанию `localhost:6379`), `REDIS_DB` (`0`, неверное значение - ошибка старта), `REDIS_PASSWORD` (необязателен) | `cache.ConfigFromEnv` |
+| Подключение при старте, лог | `connected to Redis (<addr>, db <n>)`, например `connected to Redis (redis:6379, db 0)` | `ledger/internal/app/app.go`, `app.New` |
+| Поведение без Redis | предупреждение `WARNING: Redis unavailable at startup, running without cache ...`, сервис работает с PostgreSQL, ошибки кеша только логируются | `app.New`, `cached.lookup` |
+| Кеш `GetReportSummary` | ключ `report:summary:<user>:<from>:<to>`, даты `YYYY-MM-DD`, значение - JSON, TTL 30 с. Hit - ответ из кеша (`cache hit ...`), miss - расчёт в PostgreSQL и `SET` с TTL (`cache miss ...`) | `cached.GetReportSummary`, `reportKey`, `cacheTTL` |
+| Кеш `ListBudgets` | ключ `budgets:<user>`, JSON, TTL 30 с; после успешного `SetBudget` ключ удаляется (`DEL`) | `cached.ListBudgets`, `budgetsKey`, `cached.SetBudget`, `invalidateBudgets` |
+| Сверх задания: сброс отчётов | после `AddTransaction`, `SetBudget` и импорта все ключи `report:summary:<user>:*` удаляются обходом `SCAN` + `DEL` (без блокирующего `KEYS`) | `cache.DeleteByPrefix`, `cached.invalidateReports` |
+
+**Почему в ключах есть `<user>`.** В задании ключи выглядят как `report:summary:<from>:<to>` и `budgets:all`. Здесь данные изолированы по пользователям,
+поэтому общий ключ отдал бы отчёт или бюджеты одного пользователя другому прямо из кеша. Номер пользователя в ключе исключает это и позволяет
+сбрасывать только его отчёты (`report:summary:1:` не задевает `report:summary:12:`).
+
+**Запуск Redis отдельно** (ledger локально, как в разделе [Локальный запуск без Docker](#локальный-запуск-без-docker)):
+
+```sh
+docker run -p 6379:6379 --name cashcraft-redis -d redis:7-alpine
+cd ledger && REDIS_ADDR=localhost:6379 go run ./cmd/ledger -migrate     # connected to Redis (localhost:6379, db 0)
+```
+
+Либо весь стенд: `make env && docker compose up -d --build` (`redis:7-alpine` уже в compose, ledger получает `REDIS_ADDR=redis:6379`).
+
+**Как увидеть hit и miss.** Два одинаковых запроса отчёта и логи ledger:
+
+```sh
+curl -s "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
+curl -s "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
+docker compose logs ledger | grep -E 'connected to Redis|cache (hit|miss)'
+```
+
+Первый запрос даёт `cache miss report:summary:1:2025-09-01:2025-09-30`, второй - `cache hit ...`. Содержимое Redis (если задан `REDIS_PASSWORD`,
+добавьте `-a "$REDIS_PASSWORD"` после `redis-cli`):
+
+```sh
+docker compose exec redis redis-cli --scan --pattern 'report:summary:*'
+docker compose exec redis redis-cli TTL report:summary:1:2025-09-01:2025-09-30    # не больше 30
+curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null     # заполняет budgets:1
+docker compose exec redis redis-cli GET budgets:1
+curl -s -X POST localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"category":"food","limit":500}' > /dev/null
+docker compose exec redis redis-cli EXISTS budgets:1                                   # 0: ключ сброшен после SetBudget
+```
+
+**Тесты кеша** работают без настоящего Redis (miniredis): [ledger/internal/cache/cache_test.go](ledger/internal/cache/cache_test.go) (клиент: конфигурация,
+JSON, TTL, `Delete`, недоступный сервер) и [ledger/internal/service/cached_test.go](ledger/internal/service/cached_test.go),
+[cached_invalidate_test.go](ledger/internal/service/cached_invalidate_test.go) (miss/hit, ключи по интервалам, сброс после записей, деградация без Redis).
+Запуск: `cd ledger && go test ./internal/cache/ -v && go test ./internal/service/ -run Cached -v`.
+
 ## Тесты и покрытие
 
 ```sh
@@ -547,7 +600,7 @@ Google-таблица с Apps Script - клиент API (UI проекта): в�
 | 3 | **PostgreSQL + миграции.** Схема миграциями Goose, данные реально в БД, upsert бюджета по категории, данные переживают перезапуск | [ledger/migrations](ledger/migrations) и [auth/migrations](auth/migrations) (goose, встроены в бинари, `-migrate` при старте; `make migrate-up`/`migrate-down`), `ledger/internal/repository/pg` (`ON CONFLICT (user_id, category)`) | `docker compose down && docker compose up -d` - данные в томе `pgdata` на месте; повторный `POST /api/budgets` меняет лимит, а не создаёт строку; `docker compose exec db psql -U postgres cashapp -c 'select * from budgets'` |
 | 4 | **Бизнес-правило, отчёт и CSV-экспорт.** Превышение лимита - транзакция отклоняется (конфликтный код, запись не создаётся); `GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`; простой экспорт в CSV | правило бюджета в `ledger/internal/service` (проверка и вставка под `FOR UPDATE`, [помесячный лимит](#помесячный-бюджет)); отчёт с `total`, `budget`, `percent_of_budget`; `GET /api/transactions/export.csv` | `POST /api/transactions` сверх лимита - 409 `budget exceeded`, в `GET /api/transactions` записи нет; `curl "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN"`; `curl -o transactions.csv localhost:8080/api/transactions/export.csv -H "Authorization: Bearer $TOKEN"` |
 | 5 | **Тестирование.** Table-driven unit-тесты домена и базовые HTTP-тесты хендлеров; тесты зелёные, сформирован `cover.out` | табличные тесты на testify во всех модулях, интеграционные с PostgreSQL, bufconn, контрактные; [Тесты и покрытие](#тесты-и-покрытие), таблица покрытия | `make test`, `make cover` (создаёт `cover.out` в каждом модуле и в корне), `go test -race ./...` в docker |
-| 6 | **Redis-кеш отчёта.** В Ledger кешируется результат отчёта по периоду с TTL; демонстрируется cache hit/miss (повторный вызов/логи) | `ledger/internal/service/cached.go`, `ledger/internal/cache`: ключ `report:summary:<user>:<from>:<to>`, TTL 30 секунд, сброс `SCAN` + `DEL` после записей | дважды `GET /api/reports/summary` с теми же датами, затем `docker compose logs ledger \| grep cache` - `cache miss ...`, `cache hit ...` |
+| 6 | **Redis-кеш отчёта.** В Ledger кешируется результат отчёта по периоду с TTL; демонстрируется cache hit/miss (повторный вызов/логи) | `ledger/internal/service/cached.go`, `ledger/internal/cache` ([раздел Redis](#redis-экзамен-нереляционные-базы-данных)): ключ `report:summary:<user>:<from>:<to>`, TTL 30 секунд, сброс `SCAN` + `DEL` после записей | дважды `GET /api/reports/summary` с теми же датами, затем `docker compose logs ledger \| grep cache` - `cache miss ...`, `cache hit ...` |
 | 7 | **gRPC-разделение.** Ledger - отдельный процесс (gRPC-сервер), Gateway - gRPC-клиент; все HTTP-эндпоинты проксируются в Ledger; корректный маппинг gRPC-ошибок в HTTP; ledger в compose | [proto/ledger/v1/ledger.proto](proto/ledger/v1/ledger.proto), `ledger/internal/grpcserver`, `ledger/cmd/ledger`, `ledger/ledgerclient` (контрактный тест), `gateway/main.go`, `gateway/internal/api/respond.go` (400/409/503/504/500), сервис `ledger` в compose; [раздел gRPC](#grpc) | `docker compose ps` (ledger healthy), `grpcurl -plaintext localhost:50051 list`; `docker compose stop ledger` - 503 `ledger service unavailable` и `/ready` 503 |
 | 8 | **JWT.** Минимальный поток получения токена и middleware проверки в Gateway; защищены прикладные эндпоинты; секреты и настройки из env; в README пример вызова защищённого API | auth (`/api/auth/register`, `/api/auth/login`, bcrypt, JWT HS256), `gateway/internal/api/jwt.go` (`RequireJWT`), `JWT_SECRET` только из env (обязателен, от 32 байт), `.env` в `.gitignore` и `.dockerignore`; пример с `Authorization: Bearer $TOKEN` - в [быстром старте](#быстрый-старт-docker-compose) | `curl -i localhost:8080/api/transactions` - 401 `missing or invalid token`; с токеном - 200 |
 | 9 | **Google Таблицы.** Рабочая таблица с Apps Script, минимум две операции (например, создать транзакцию и получить отчёт в лист); скрипты и шаги подключения описаны в README | [sheets/Code.gs](sheets/Code.gs), [sheets/README.md](sheets/README.md), раздел [Google Sheets](#google-sheets); операции: отправить транзакции, отправить бюджеты, построить отчёт в лист, загрузить транзакции | [живая таблица](https://docs.google.com/spreadsheets/d/1FR-KRaI957M_2bIwwMBAu-0fTwpA8M2wwSZyqtRIymw/edit?usp=sharing) со скриншотами в [docs/demo.md](docs/demo.md#живая-таблица-на-стенде-vps): внести траты в таблицу, **Cashapp - Построить отчёт** |
