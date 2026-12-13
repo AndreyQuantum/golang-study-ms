@@ -114,8 +114,11 @@ func TestMigration00004AmountPositive(t *testing.T) {
 
 	_, err = provider.UpTo(ctx, 4)
 	require.NoError(t, err)
-	require.Error(t, insert("-5"))
-	require.Error(t, insert("0"))
+	for _, amount := range []string{"-5", "0"} {
+		err = insert(amount)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "expenses_amount_check", "сумма %s отвергнута именно CHECK", amount)
+	}
 	require.NoError(t, insert("5"))
 
 	_, err = provider.DownTo(ctx, 3)

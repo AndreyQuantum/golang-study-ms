@@ -98,5 +98,6 @@ func assertSchemaWorks(t *testing.T, pool *sql.DB) {
 	for _, amount := range []string{"0", "-1"} {
 		_, err = pool.ExecContext(ctx, `INSERT INTO expenses (user_id, amount, category, date) VALUES (1, `+amount+`, 'food', '2026-10-01')`)
 		require.Error(t, err, "CHECK amount > 0 из миграции 00004: сумма %s", amount)
+		assert.Contains(t, err.Error(), "expenses_amount_check", "сумма %s отвергнута именно CHECK", amount)
 	}
 }
