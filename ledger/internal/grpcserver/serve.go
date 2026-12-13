@@ -30,9 +30,10 @@ const (
 	MaxSendMsgSize = 64 << 20
 )
 
-// serverOptions - настройки grpc.Server: перехват паники (recoveryInterceptor первым в цепочке), лимиты сообщений и политика keepalive. Клиент gateway шлёт keepalive-пинги
-// раз в 10 секунд даже без активных вызовов, поэтому серверу нужна политика, которая их разрешает (по умолчанию
-// слишком частые пинги закрывают соединение с too_many_pings).
+// serverOptions - настройки grpc.Server: перехват паники (recoveryInterceptor первым в цепочке), лимиты сообщений
+// и политика keepalive. Клиент gateway шлёт keepalive-пинги раз в 10 секунд даже без активных вызовов, поэтому
+// серверу нужна политика, которая их разрешает (по умолчанию слишком частые пинги закрывают соединение
+// с too_many_pings).
 func serverOptions() []grpc.ServerOption {
 	return []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(recoveryInterceptor),
