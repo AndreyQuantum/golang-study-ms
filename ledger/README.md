@@ -49,7 +49,7 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 Те же файлы встроены в бинарь: `migrations/embed.go` (`//go:embed *.sql`, `var FS embed.FS`). Без goose CLI схему применяет
 `ledgerapp.Migrate(ctx)`: DSN берётся из того же окружения, что у `ledgerapp.New` (`DATABASE_URL` или `DB_*`), миграции применяет библиотека goose
 (`internal/app/migrate.go`: Provider API, диалект postgres, стандартная таблица `goose_db_version`, advisory-блокировка на время миграции).
-Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 3)` и ничего не меняет.
+Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 4)` и ничего не меняет.
 `ledgerapp.New` миграции не запускает. Сервер `cmd/ledger` с флагом `-migrate` вызывает `ledgerapp.Migrate` до того, как начать слушать порт (так стартует ledger в compose);
 без флага схема должна быть уже применена.
 
