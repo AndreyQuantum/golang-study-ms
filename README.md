@@ -246,6 +246,7 @@ Gateway стартует и без ledger и auth (gRPC-соединения л�
 | `JWT_TTL` | `24h` | время жизни токена |
 | `REQUEST_TIMEOUT` | `2s` | таймаут запроса gateway |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, `postgres`, `cashapp` | учётные данные и база PostgreSQL; из них собирается `DATABASE_URL` ledger и auth. Только латинские буквы и цифры (пароль входит в URL без экранирования); смена пароля не меняет уже созданный том `pgdata` |
+| `REDIS_DB` | `0` | номер базы Redis, в которой ledger хранит кеш |
 | `REDIS_PASSWORD` | пусто | пусто - Redis без пароля, иначе Redis стартует с `--requirepass`, ledger подключается с этим паролем |
 | `DB_PORT`, `REDIS_PORT`, `LEDGER_PORT`, `AUTH_PORT` | `5432`, `6379`, `50051`, `50052` | порты на хосте, публикуются только на `127.0.0.1` |
 | `GATEWAY_PORT` | `8080` | порт gateway на хосте |
