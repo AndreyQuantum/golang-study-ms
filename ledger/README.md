@@ -42,14 +42,14 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
 goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 ```
 
-Команды выполняются из корня репозитория (или `make migrate-up` / `make migrate-down`, они берут базу из `.env`). Миграции: `00001_create_budgets`, `00002_create_expenses`
-и `00003_user_scope` (колонка `user_id` в обеих таблицах, бюджет уникален по `(user_id, category)`). Таблицы: `budgets` (`limit_amount > 0`) и `expenses`
-(`amount <> 0`, индекс `expenses_user_category_date_idx` по `(user_id, category, date)`).
+Команды выполняются из корня репозитория (или `make migrate-up` / `make migrate-down`, они берут базу из `.env`). Миграции: `00001_create_budgets`, `00002_create_expenses`,
+`00003_user_scope` (колонка `user_id` в обеих таблицах, бюджет уникален по `(user_id, category)`) и `00004_amount_positive` (`amount > 0` вместо `amount <> 0`). Таблицы: `budgets` (`limit_amount > 0`) и `expenses`
+(`amount > 0`, индекс `expenses_user_category_date_idx` по `(user_id, category, date)`).
 
 Те же файлы встроены в бинарь: `migrations/embed.go` (`//go:embed *.sql`, `var FS embed.FS`). Без goose CLI схему применяет
 `ledgerapp.Migrate(ctx)`: DSN берётся из того же окружения, что у `ledgerapp.New` (`DATABASE_URL` или `DB_*`), миграции применяет библиотека goose
 (`internal/app/migrate.go`: Provider API, диалект postgres, стандартная таблица `goose_db_version`, advisory-блокировка на время миграции).
-Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 3)` и ничего не меняет.
+Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 4)` и ничего не меняет.
 `ledgerapp.New` миграции не запускает. Сервер `cmd/ledger` с флагом `-migrate` вызывает `ledgerapp.Migrate` до того, как начать слушать порт (так стартует ledger в compose);
 без флага схема должна быть уже применена.
 
@@ -116,6 +116,8 @@ go run ./cmd/demo -seed budgets.json -demo
 `budget` и `percent_of_budget` в отчёте - `optional double`. Код генерирует `make proto` из корня репозитория (`scripts/gen-proto.sh`: контейнер `golang:1.26`, `protoc` 3.21.12, `protoc-gen-go` v1.36.12, `protoc-gen-go-grpc` v1.6.2, локальный `protoc` не нужен).
 
 Сервер (`internal/grpcserver`) переводит сообщения в доменные типы (`internal/grpcconv`), вызывает `ledger.Service` и переводит ошибки в коды:
+
+Первым в цепочке unary-интерсепторов стоит `recoveryInterceptor` (`internal/grpcserver/recovery.go`): паника обработчика пишется в лог со стеком, клиент получает `INTERNAL` с текстом `internal error`, сервер продолжает работать.
 
 | Ошибка сервиса | Код gRPC | Сообщение |
 |----------------|----------|-----------|

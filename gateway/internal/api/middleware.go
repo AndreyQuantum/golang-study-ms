@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"runtime/debug"
 	"time"
 )
 
@@ -66,4 +67,45 @@ func Timeout(d time.Duration) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// startedWriter запоминает, что ответ уже начат (был WriteHeader или Write).
+type startedWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (s *startedWriter) WriteHeader(code int) {
+	s.started = true
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *startedWriter) Write(b []byte) (int, error) {
+	s.started = true
+	return s.ResponseWriter.Write(b)
+}
+
+// Recoverer ловит панику обработчика: пишет её значение и стек в лог и отвечает 500 {"error":"internal server error"}.
+// http.ErrAbortHandler - штатный способ оборвать ответ, его пробрасывает дальше net/http. Timeout запускает обработчик
+// в той же горутине, поэтому Recoverer внутри Logging ловит панику и любого обработчика, и middleware под ним;
+// Logging снаружи видит итоговый статус 500. Если ответ уже начат, 500 не пишется (клиент получил свой статус и
+// часть тела), паника только попадает в лог; Logging в этом случае покажет 500, хотя клиент получил другой статус.
+func Recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &startedWriter{ResponseWriter: w}
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+			if rec == http.ErrAbortHandler {
+				panic(rec)
+			}
+			log.Printf("panic: %v %s %s\n%s", rec, r.Method, r.URL.Path, debug.Stack())
+			if !sw.started {
+				writeError(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+		next.ServeHTTP(sw, r)
+	})
 }

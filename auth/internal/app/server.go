@@ -23,11 +23,12 @@ type GRPCServer struct {
 	health *health.Server
 }
 
-// serverOptions - настройки grpc.Server: политика keepalive. Клиент gateway шлёт keepalive-пинги раз в 10 секунд даже
-// без активных вызовов, поэтому серверу нужна политика, которая их разрешает (по умолчанию слишком частые пинги
-// закрывают соединение с too_many_pings). Сообщения auth малы, лимиты gRPC по умолчанию (4 MiB) достаточны.
+// serverOptions - настройки grpc.Server: перехват паники (recoveryInterceptor первым в цепочке) и политика keepalive.
+// Клиент gateway шлёт keepalive-пинги раз в 10 секунд даже без активных вызовов, поэтому серверу нужна политика,
+// которая их разрешает (по умолчанию слишком частые пинги закрывают соединение с too_many_pings). Сообщения auth малы, лимиты gRPC по умолчанию (4 MiB) достаточны.
 func serverOptions() []grpc.ServerOption {
 	return []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(recoveryInterceptor),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
 	}
 }

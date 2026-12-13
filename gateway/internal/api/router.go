@@ -61,8 +61,9 @@ func NewRouter(svc ledger.Service, opts ...RouterOption) http.Handler {
 	}
 	h := NewHandler(svc)
 	r := chi.NewRouter()
-	// Logging снаружи, чтобы в логе был итоговый статус (в том числе 504); Timeout покрывает /ping и все /api.
-	r.Use(Logging, JSONContentType, Timeout(cfg.timeout))
+	// Logging снаружи, чтобы в логе был итоговый статус (в том числе 504 и 500 после паники, её ловит Recoverer);
+	// Timeout покрывает /ping и все /api.
+	r.Use(Logging, JSONContentType, Recoverer, Timeout(cfg.timeout))
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
