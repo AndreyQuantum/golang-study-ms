@@ -4,13 +4,21 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/AndreyQuantum/golang-study-ms/ledger/api/ledgerv1"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/service"
 )
 
 func TestRecoveryInterceptor(t *testing.T) {
@@ -67,4 +75,33 @@ func TestRecoveryInterceptor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// panicService паникует в ListBudgets; остальные методы не нужны (nil-интерфейс).
+type panicService struct{ service.Service }
+
+func (panicService) ListBudgets(context.Context, int64) ([]domain.Budget, error) { panic("boom") }
+
+// recoveryInterceptor подключён в serverOptions: паника сервиса на настоящем сервере даёт codes.Internal.
+func TestGRPCServerRecoversServicePanic(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	lis := bufconn.Listen(1 << 20)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = NewGRPCServer(panicService{}).Serve(ctx, lis, time.Second) }()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	_, err = ledgerv1.NewLedgerServiceClient(conn).ListBudgets(ctx, &ledgerv1.ListBudgetsRequest{UserId: 1})
+
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Contains(t, buf.String(), "boom")
 }

@@ -5,12 +5,16 @@ import (
 	"context"
 	"log"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/AndreyQuantum/golang-study-ms/auth/api/authv1"
+	"github.com/AndreyQuantum/golang-study-ms/auth/internal/service"
 )
 
 func TestRecoveryInterceptor(t *testing.T) {
@@ -67,4 +71,24 @@ func TestRecoveryInterceptor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// panicService паникует в Login; остальные методы не нужны (nil-интерфейс).
+type panicService struct{ service.Service }
+
+func (panicService) Login(context.Context, string, string) (service.Token, error) { panic("boom") }
+
+// recoveryInterceptor подключён в serverOptions: паника сервиса на настоящем сервере даёт codes.Internal.
+func TestGRPCServerRecoversServicePanic(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	conn, _, _ := serve(t, NewGRPCServer(panicService{}), time.Second)
+
+	_, err := authv1.NewAuthServiceClient(conn).Login(context.Background(), &authv1.LoginRequest{Email: "a@b.c", Password: "x"})
+
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Contains(t, buf.String(), "boom")
 }
