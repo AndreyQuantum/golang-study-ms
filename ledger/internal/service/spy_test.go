@@ -9,6 +9,12 @@ import (
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/memory"
 )
 
+// testUser и otherUser - пользователи тестов сервиса.
+const (
+	testUser  int64 = 1
+	otherUser int64 = 2
+)
+
 // spy оборачивает memory.Store: помнит порядок вызовов и то, были ли они внутри транзакции.
 type spy struct {
 	store *memory.Store
@@ -76,24 +82,24 @@ type spyBudgets struct {
 	inner domain.BudgetRepository
 }
 
-func (r *spyBudgets) Upsert(ctx context.Context, b domain.Budget) error {
+func (r *spyBudgets) Upsert(ctx context.Context, userID int64, b domain.Budget) error {
 	r.s.record("Budgets.Upsert")
-	return r.inner.Upsert(ctx, b)
+	return r.inner.Upsert(ctx, userID, b)
 }
 
-func (r *spyBudgets) GetByCategory(ctx context.Context, c string) (domain.Budget, error) {
+func (r *spyBudgets) GetByCategory(ctx context.Context, userID int64, c string) (domain.Budget, error) {
 	r.s.record("Budgets.GetByCategory")
-	return r.inner.GetByCategory(ctx, c)
+	return r.inner.GetByCategory(ctx, userID, c)
 }
 
-func (r *spyBudgets) GetByCategoryForUpdate(ctx context.Context, c string) (domain.Budget, error) {
+func (r *spyBudgets) GetByCategoryForUpdate(ctx context.Context, userID int64, c string) (domain.Budget, error) {
 	r.s.record("Budgets.GetByCategoryForUpdate")
-	return r.inner.GetByCategoryForUpdate(ctx, c)
+	return r.inner.GetByCategoryForUpdate(ctx, userID, c)
 }
 
-func (r *spyBudgets) List(ctx context.Context) ([]domain.Budget, error) {
+func (r *spyBudgets) List(ctx context.Context, userID int64) ([]domain.Budget, error) {
 	r.s.record("Budgets.List")
-	return r.inner.List(ctx)
+	return r.inner.List(ctx, userID)
 }
 
 type spyExpenses struct {
@@ -101,32 +107,32 @@ type spyExpenses struct {
 	inner domain.ExpenseRepository
 }
 
-func (r *spyExpenses) Add(ctx context.Context, t domain.Transaction) (domain.Transaction, error) {
+func (r *spyExpenses) Add(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
 	r.s.record("Expenses.Add")
-	return r.inner.Add(ctx, t)
+	return r.inner.Add(ctx, userID, t)
 }
 
-func (r *spyExpenses) List(ctx context.Context) ([]domain.Transaction, error) {
+func (r *spyExpenses) List(ctx context.Context, userID int64) ([]domain.Transaction, error) {
 	r.s.record("Expenses.List")
-	return r.inner.List(ctx)
+	return r.inner.List(ctx, userID)
 }
 
-func (r *spyExpenses) SumByCategory(ctx context.Context, c string) (domain.Money, error) {
+func (r *spyExpenses) SumByCategory(ctx context.Context, userID int64, c string) (domain.Money, error) {
 	r.s.record("Expenses.SumByCategory")
-	return r.inner.SumByCategory(ctx, c)
+	return r.inner.SumByCategory(ctx, userID, c)
 }
 
-func (r *spyExpenses) TotalsByCategory(ctx context.Context, from, to time.Time) ([]domain.CategoryTotal, error) {
+func (r *spyExpenses) TotalsByCategory(ctx context.Context, userID int64, from, to time.Time) ([]domain.CategoryTotal, error) {
 	r.s.record("Expenses.TotalsByCategory")
-	return r.inner.TotalsByCategory(ctx, from, to)
+	return r.inner.TotalsByCategory(ctx, userID, from, to)
 }
 
-func (r *spyExpenses) Categories(ctx context.Context, from, to time.Time) ([]string, error) {
+func (r *spyExpenses) Categories(ctx context.Context, userID int64, from, to time.Time) ([]string, error) {
 	r.s.record("Expenses.Categories")
-	return r.inner.Categories(ctx, from, to)
+	return r.inner.Categories(ctx, userID, from, to)
 }
 
-func (r *spyExpenses) SumByCategoryBetween(ctx context.Context, c string, from, to time.Time) (domain.Money, error) {
+func (r *spyExpenses) SumByCategoryBetween(ctx context.Context, userID int64, c string, from, to time.Time) (domain.Money, error) {
 	r.s.record("Expenses.SumByCategoryBetween")
-	return r.inner.SumByCategoryBetween(ctx, c, from, to)
+	return r.inner.SumByCategoryBetween(ctx, userID, c, from, to)
 }

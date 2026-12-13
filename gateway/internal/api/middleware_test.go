@@ -107,7 +107,7 @@ func TestRouterTimesOutSlowService(t *testing.T) {
 			rec := httptest.NewRecorder()
 
 			start := time.Now()
-			NewRouter(svc, WithTimeout(30*time.Millisecond)).ServeHTTP(rec, req)
+			testRouter(svc, WithTimeout(30*time.Millisecond)).ServeHTTP(rec, req)
 
 			requireJSON(t, rec, http.StatusGatewayTimeout)
 			assert.JSONEq(t, `{"error":"request timeout"}`, rec.Body.String())
@@ -124,7 +124,7 @@ func TestRouterClientCancelMapsTo504(t *testing.T) {
 	cancel()
 	req := httptest.NewRequest(http.MethodGet, "/api/transactions", nil).WithContext(ctx)
 	rec := httptest.NewRecorder()
-	NewRouter(svc).ServeHTTP(rec, req)
+	testRouter(svc).ServeHTTP(rec, req)
 	requireJSON(t, rec, http.StatusGatewayTimeout)
 	assert.JSONEq(t, `{"error":"request timeout"}`, rec.Body.String())
 }
@@ -142,7 +142,7 @@ func TestRouterDefaultTimeout(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := &fakeService{}
 			req := httptest.NewRequest(http.MethodGet, "/api/transactions", nil)
-			NewRouter(svc, tt.opts...).ServeHTTP(httptest.NewRecorder(), req)
+			testRouter(svc, tt.opts...).ServeHTTP(httptest.NewRecorder(), req)
 
 			deadline, ok := svc.lastCtx().Deadline()
 			require.True(t, ok)
@@ -163,7 +163,7 @@ func TestSlowRequestsDoNotLeakGoroutines(t *testing.T) {
 	// без t.Parallel() и параллельных клиентов: считаем горутины процесса
 	before := runtime.NumGoroutine()
 	svc := &fakeService{wait: true}
-	router := NewRouter(svc, WithTimeout(time.Millisecond))
+	router := testRouter(svc, WithTimeout(time.Millisecond))
 	for range 50 {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", nil))

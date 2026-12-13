@@ -12,7 +12,7 @@ func TestMain(m *testing.M) { Main(m) }
 
 func TestOpenTruncatesTables(t *testing.T) {
 	pool := Open(t)
-	_, err := pool.Exec(`INSERT INTO budgets(category, limit_amount) VALUES('x', 1)`)
+	_, err := pool.Exec(`INSERT INTO budgets(user_id, category, limit_amount) VALUES(1, 'x', 1)`)
 	require.NoError(t, err)
 
 	pool2 := Open(t)

@@ -34,3 +34,7 @@ go.work.sum
 
 # Coverage report
 cover.html
+
+# Бинари и покрытие, которые создает Makefile
+/bin/
+cover.out

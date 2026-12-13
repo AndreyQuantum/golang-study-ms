@@ -35,11 +35,13 @@ type importResult struct {
 // Если ctx отменён или истёк до обработки всех элементов, возвращается частичная сводка и ошибка, оборачивающая ctx.Err().
 // Необработанные и прерванные отменой элементы не входят ни в Accepted, ни в Rejected. Если отмена пришла уже после
 // обработки всех элементов, ошибки нет. Ошибки в сводке отсортированы по индексу элемента в исходном срезе.
-func (s *service) ImportTransactions(ctx context.Context, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
+func (s *service) ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
 	empty := domain.ImportSummary{Errors: []domain.ImportError{}}
-	if workers < 1 || workers > domain.MaxImportWorkers {
-		return empty, &domain.ValidationError{Field: "workers",
-			Message: fmt.Sprintf("workers must be an integer between 1 and %d", domain.MaxImportWorkers)}
+	if err := domain.ValidateUserID(userID); err != nil {
+		return empty, err
+	}
+	if err := validateWorkers(workers); err != nil {
+		return empty, err
 	}
 	if len(txs) > domain.MaxImportItems {
 		return empty, &domain.ValidationError{Field: "transactions",
@@ -79,7 +81,7 @@ func (s *service) ImportTransactions(ctx context.Context, txs []domain.Transacti
 					return
 				default:
 				}
-				_, err := s.AddTransaction(ctx, job.tx)
+				_, err := s.AddTransaction(ctx, userID, job.tx)
 				if err != nil && ctx.Err() != nil && !isDomainError(err) {
 					continue // прервано отменой: элемент не считается ни принятым, ни отклонённым
 				}
@@ -121,6 +123,15 @@ func (s *service) ImportTransactions(ctx context.Context, txs []domain.Transacti
 		return summary, fmt.Errorf("import interrupted after %d of %d transactions: %w", processed, len(txs), ctx.Err())
 	}
 	return summary, nil
+}
+
+// validateWorkers проверяет число воркеров импорта (JSON и CSV).
+func validateWorkers(workers int) error {
+	if workers < 1 || workers > domain.MaxImportWorkers {
+		return &domain.ValidationError{Field: "workers",
+			Message: fmt.Sprintf("workers must be an integer between 1 and %d", domain.MaxImportWorkers)}
+	}
+	return nil
 }
 
 // isDomainError - отказ по правилам предметной области (а не сбой из-за отмены ctx).

@@ -40,3 +40,30 @@ func TestMoneyFloatAndString(t *testing.T) {
 		t.Errorf("String() = %q, want 0.05", got)
 	}
 }
+
+func TestMoneyPercentOf(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		spent, limit Money
+		want         float64
+	}{
+		{"nothing spent", 0, 50000, 0},
+		{"ninety percent", 45000, 50000, 90},
+		{"exactly at limit", 50000, 50000, 100},
+		{"overspent", 75000, 50000, 150},
+		{"one third rounds down", 100, 300, 33.33},
+		{"two thirds rounds up", 200, 300, 66.67},
+		{"float noise in cents", MoneyFromFloat(0.1) + MoneyFromFloat(0.2), MoneyFromFloat(0.3), 100},
+		{"tiny share", 1, 99999999999999, 0},
+		{"half a hundredth rounds away from zero", 1, 20000, 0.01},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.spent.PercentOf(tt.limit); got != tt.want {
+				t.Errorf("Money(%d).PercentOf(%d) = %v, want %v", tt.spent, tt.limit, got, tt.want)
+			}
+		})
+	}
+}

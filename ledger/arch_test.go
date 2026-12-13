@@ -8,9 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,10 +81,20 @@ func TestDependencyDirection(t *testing.T) {
 		"database/sql",
 		"github.com/jackc/pgx",
 		"github.com/redis/go-redis",
+		"github.com/pressly/goose",
 		module + "/internal/db",
 		module + "/internal/cache",
+		module + "/migrations",
 	}
 	repos := []string{module + "/internal/repository/memory", module + "/internal/repository/pg"}
+	transport := []string{
+		"google.golang.org/grpc",
+		"google.golang.org/protobuf",
+		module + "/api",
+		module + "/internal/grpcserver",
+		module + "/internal/grpcconv",
+		module + "/ledgerclient",
+	}
 
 	t.Run("domain depends on nothing of ledger", func(t *testing.T) {
 		for _, imp := range pkgs["/internal/domain"] {
@@ -90,7 +102,7 @@ func TestDependencyDirection(t *testing.T) {
 				t.Errorf("domain импортирует %q", imp)
 			}
 		}
-		requireNoImports(t, pkgs, "/internal/domain", infra...)
+		requireNoImports(t, pkgs, "/internal/domain", append(append([]string{}, infra...), transport...)...)
 	})
 
 	t.Run("repositories depend only on domain", func(t *testing.T) {
@@ -104,16 +116,59 @@ func TestDependencyDirection(t *testing.T) {
 		}
 	})
 
-	t.Run("service knows no storage", func(t *testing.T) {
-		requireNoImports(t, pkgs, "/internal/service", append(append([]string{}, infra...), repos...)...)
+	t.Run("service knows no storage and no gRPC", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/internal/service", slices.Concat(infra, repos, transport)...)
 	})
 
-	t.Run("public package is a thin entry point", func(t *testing.T) {
-		requireNoImports(t, pkgs, "", append(append([]string{}, infra...), repos...)...)
+	t.Run("public package is only the contract", func(t *testing.T) {
+		requireNoImports(t, pkgs, "", slices.Concat(infra, repos, transport, []string{module + "/internal/app"})...)
+	})
+
+	t.Run("ledgertest knows no storage and no gRPC", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/ledgertest", slices.Concat(infra, []string{module + "/internal/repository/pg"}, transport, []string{module + "/internal/app"})...)
+	})
+
+	t.Run("ledgerapp is the only public package that wires infrastructure", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/ledgerapp", slices.Concat(repos, transport)...)
+		assert.Contains(t, pkgs["/ledgerapp"], module+"/internal/app")
+	})
+
+	t.Run("grpc server and converters know no storage", func(t *testing.T) {
+		for _, pkg := range []string{"/internal/grpcserver", "/internal/grpcconv"} {
+			requireNoImports(t, pkgs, pkg, slices.Concat(infra, repos, []string{module + "/internal/app", module + "/ledgerclient"})...)
+		}
+	})
+
+	t.Run("public grpc client knows no storage and no server", func(t *testing.T) {
+		requireNoImports(t, pkgs, "/ledgerclient", slices.Concat(infra, repos, []string{
+			module + "/internal/app", module + "/internal/service", module + "/internal/grpcserver",
+		})...)
+	})
+
+	t.Run("generated api depends only on protobuf and grpc", func(t *testing.T) {
+		for _, imp := range pkgs["/api/ledgerv1"] {
+			if strings.HasPrefix(imp, module) {
+				t.Errorf("api/ledgerv1 импортирует %q", imp)
+			}
+		}
+		requireNoImports(t, pkgs, "/api/ledgerv1", infra...)
+	})
+
+	t.Run("migrations embed only sql files", func(t *testing.T) {
+		imports, ok := pkgs["/migrations"]
+		require.True(t, ok, "пакет migrations со встроенными миграциями не найден")
+		for _, imp := range imports {
+			if imp != "embed" {
+				t.Errorf("migrations импортирует %q: пакет только встраивает *.sql", imp)
+			}
+		}
 	})
 
 	t.Run("only app wires infrastructure", func(t *testing.T) {
-		wired := []string{module + "/internal/repository/pg", module + "/internal/db", module + "/internal/cache"}
+		wired := []string{
+			module + "/internal/repository/pg", module + "/internal/db", module + "/internal/cache",
+			module + "/migrations", "github.com/pressly/goose",
+		}
 		for pkg, imports := range pkgs {
 			if pkg == "/internal/app" || pkg == "/internal/testdb" {
 				continue // testdb импортирует internal/db и используется только из _test.go
@@ -161,4 +216,55 @@ func TestNoNonContextDBCalls(t *testing.T) {
 			}
 		}
 	}
+}
+
+// transitiveDeps возвращает все зависимости пакета (`go list -deps`, пакет задаётся путём относительно модуля: "." или "./ledgerclient").
+func transitiveDeps(t *testing.T, pkg string) []string {
+	t.Helper()
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go не найден в PATH")
+	}
+	cmd := exec.Command(goBin, "list", "-deps", "-f", "{{.ImportPath}}", pkg)
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	require.NoError(t, cmd.Run(), stderr.String())
+	deps := strings.Fields(out.String())
+	require.NotEmpty(t, deps)
+	return deps
+}
+
+// TestPublicContractTransitiveDeps: пакеты, которые импортирует gateway (контракт, клиент, сервис в памяти), не тянут
+// транзитивно ни БД, ни Redis, ни goose, ни internal/app, internal/db, internal/cache, репозиторий pg и миграции.
+// Прямых импортов мало: фабрики в корневом пакете когда-то тащили все драйверы за собой.
+func TestPublicContractTransitiveDeps(t *testing.T) {
+	forbidden := []string{
+		"database/sql",
+		"github.com/jackc/pgx",
+		"github.com/redis/",
+		"github.com/pressly/goose",
+		module + "/internal/app",
+		module + "/internal/repository/pg",
+		module + "/internal/db",
+		module + "/internal/cache",
+		module + "/migrations",
+		module + "/ledgerapp",
+	}
+	for _, pkg := range []string{".", "./ledgertest", "./ledgerclient", "./api/ledgerv1"} {
+		t.Run(pkg, func(t *testing.T) {
+			for _, d := range transitiveDeps(t, pkg) {
+				for _, f := range forbidden {
+					if d == f || strings.HasPrefix(d, strings.TrimSuffix(f, "/")+"/") || (strings.HasSuffix(f, "/") && strings.HasPrefix(d, f)) {
+						t.Errorf("%s транзитивно зависит от %s (запрещено %s)", pkg, d, f)
+					}
+				}
+			}
+		})
+	}
+	t.Run("detector sees ledgerapp", func(t *testing.T) {
+		// контроль: фабрики действительно тянут драйверы, иначе проверка выше ничего не доказывает
+		deps := transitiveDeps(t, "./ledgerapp")
+		assert.Contains(t, deps, "database/sql")
+		assert.Contains(t, deps, module+"/internal/app")
+	})
 }

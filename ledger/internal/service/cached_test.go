@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,15 +19,18 @@ import (
 )
 
 type fakeCache struct {
-	mu      sync.Mutex
-	data    map[string][]byte
-	ttls    map[string]time.Duration
-	getErr  error
-	setErr  error
-	delErr  error
-	deleted []string
-	gets    int
-	sets    int
+	mu        sync.Mutex
+	data      map[string][]byte
+	ttls      map[string]time.Duration
+	getErr    error
+	setErr    error
+	delErr    error
+	prefixErr error
+	deleted   []string
+	prefixes  []string // аргументы DeleteByPrefix по порядку
+	prefixCtx []error  // ctx.Err() в момент каждого DeleteByPrefix
+	gets      int
+	sets      int
 }
 
 func newFakeCache() *fakeCache {
@@ -76,20 +80,49 @@ func (f *fakeCache) Delete(_ context.Context, keys ...string) error {
 	return nil
 }
 
+func (f *fakeCache) DeleteByPrefix(ctx context.Context, prefix string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prefixes = append(f.prefixes, prefix)
+	f.prefixCtx = append(f.prefixCtx, ctx.Err())
+	if f.prefixErr != nil {
+		return f.prefixErr
+	}
+	for k := range f.data {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.data, k)
+		}
+	}
+	return nil
+}
+
+func (f *fakeCache) prefixCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.prefixes...)
+}
+
+func (f *fakeCache) has(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.data[key]
+	return ok
+}
+
 type countingService struct {
 	Service
 	budgetCalls int
 	reportCalls int
 }
 
-func (c *countingService) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
+func (c *countingService) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
 	c.budgetCalls++
-	return c.Service.ListBudgets(ctx)
+	return c.Service.ListBudgets(ctx, userID)
 }
 
-func (c *countingService) GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error) {
+func (c *countingService) GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error) {
 	c.reportCalls++
-	return c.Service.GetReportSummary(ctx, from, to)
+	return c.Service.GetReportSummary(ctx, userID, from, to)
 }
 
 func captureLog(t *testing.T) *bytes.Buffer {
@@ -107,16 +140,16 @@ func TestCachedReportSummaryMissThenHit(t *testing.T) {
 	s := NewCached(inner, fc)
 	ctx := context.Background()
 
-	first, err := s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	first, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
-	second, err := s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	second, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 
 	assert.Equal(t, first, second)
 	assert.Equal(t, 1, inner.reportCalls)
-	assert.Equal(t, 30*time.Second, fc.ttls["report:summary:2026-10-01:2026-10-10"])
-	assert.Contains(t, buf.String(), "cache miss report:summary:2026-10-01:2026-10-10")
-	assert.Contains(t, buf.String(), "cache hit report:summary:2026-10-01:2026-10-10")
+	assert.Equal(t, 30*time.Second, fc.ttls["report:summary:1:2026-10-01:2026-10-10"])
+	assert.Contains(t, buf.String(), "cache miss report:summary:1:2026-10-01:2026-10-10")
+	assert.Contains(t, buf.String(), "cache hit report:summary:1:2026-10-01:2026-10-10")
 }
 
 func TestCachedReportSummaryKeyPerInterval(t *testing.T) {
@@ -126,9 +159,9 @@ func TestCachedReportSummaryKeyPerInterval(t *testing.T) {
 	s := NewCached(inner, fc)
 	ctx := context.Background()
 
-	_, err := s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
-	_, err = s.GetReportSummary(ctx, day(10, 1), day(10, 31))
+	_, err = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 
 	assert.Equal(t, 2, inner.reportCalls)
@@ -142,23 +175,23 @@ func TestCachedListBudgetsAndInvalidation(t *testing.T) {
 	s := NewCached(inner, fc)
 	ctx := context.Background()
 
-	require.NoError(t, s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
+	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 
-	got, err := s.ListBudgets(ctx)
+	got, err := s.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{Category: "food", Limit: 100}}, got)
-	_, err = s.ListBudgets(ctx)
+	assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 100}}, got)
+	_, err = s.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
 	assert.Equal(t, 1, inner.budgetCalls)
-	assert.Contains(t, buf.String(), "cache hit budgets:all")
-	assert.Equal(t, 30*time.Second, fc.ttls["budgets:all"])
+	assert.Contains(t, buf.String(), "cache hit budgets:1")
+	assert.Equal(t, 30*time.Second, fc.ttls["budgets:1"])
 
-	require.NoError(t, s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 200}))
-	assert.Contains(t, fc.deleted, "budgets:all")
+	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 200}))
+	assert.Contains(t, fc.deleted, "budgets:1")
 
-	got, err = s.ListBudgets(ctx)
+	got, err = s.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{Category: "food", Limit: 200}}, got)
+	assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 200}}, got)
 	assert.Equal(t, 2, inner.budgetCalls)
 }
 
@@ -167,7 +200,7 @@ func TestCachedFailedSetBudgetDoesNotInvalidate(t *testing.T) {
 	fc := newFakeCache()
 	s := NewCached(newService(), fc)
 
-	err := s.SetBudget(context.Background(), domain.Budget{Category: "", Limit: 1})
+	err := s.SetBudget(context.Background(), testUser, domain.Budget{Category: "", Limit: 1})
 	require.Error(t, err)
 	assert.Empty(t, fc.deleted)
 }
@@ -181,19 +214,19 @@ func TestCachedDegradesWhenCacheFails(t *testing.T) {
 	s := NewCached(inner, fc)
 	ctx := context.Background()
 
-	require.NoError(t, s.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
+	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 
-	budgets, err := s.ListBudgets(ctx)
+	budgets, err := s.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
 	assert.Len(t, budgets, 1)
 
-	report, err := s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	report, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, 180.30, report.Total)
 	assert.Contains(t, buf.String(), "redis down")
 	assert.Contains(t, buf.String(), "falling back to database")
 
-	_, err = s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	_, err = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, 2, inner.reportCalls)
 }
@@ -204,10 +237,10 @@ func TestCachedPassesThroughTransactions(t *testing.T) {
 	s := NewCached(newService(), fc)
 	ctx := context.Background()
 
-	saved, err := s.AddTransaction(ctx, domain.Transaction{Amount: 5, Category: "x", Date: day(10, 1)})
+	saved, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "x", Date: day(10, 1)})
 	require.NoError(t, err)
 	assert.Equal(t, 1, saved.ID)
-	list, err := s.ListTransactions(ctx)
+	list, err := s.ListTransactions(ctx, testUser)
 	require.NoError(t, err)
 	assert.Len(t, list, 1)
 	assert.Zero(t, fc.gets+fc.sets, "транзакции кеш не трогают")
@@ -230,7 +263,7 @@ func TestCachedInvalidIntervalSkipsCache(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := s.GetReportSummary(context.Background(), tt.from, tt.to)
+			_, err := s.GetReportSummary(context.Background(), testUser, tt.from, tt.to)
 			var ve *domain.ValidationError
 			require.ErrorAs(t, err, &ve)
 			assert.Equal(t, tt.wantMsg, ve.Message)
@@ -273,12 +306,12 @@ type ctxService struct {
 	err  error
 }
 
-func (c *ctxService) GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error) {
+func (c *ctxService) GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error) {
 	c.mark = ctx.Value(ctxKey{})
 	if c.err != nil {
 		return domain.ReportSummary{}, c.err
 	}
-	return c.Service.GetReportSummary(ctx, from, to)
+	return c.Service.GetReportSummary(ctx, userID, from, to)
 }
 
 func TestCachedPassesContextToCacheAndInner(t *testing.T) {
@@ -288,7 +321,7 @@ func TestCachedPassesContextToCacheAndInner(t *testing.T) {
 	s := NewCached(inner, cc)
 	ctx := context.WithValue(context.Background(), ctxKey{}, "marker")
 
-	_, err := s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 
 	assert.Equal(t, "marker", inner.mark)
@@ -303,7 +336,7 @@ func TestCachedReportNotCachedOnCancel(t *testing.T) {
 		inner := &ctxService{Service: seeded(t), err: cause}
 		s := NewCached(inner, fc)
 
-		_, err := s.GetReportSummary(context.Background(), day(10, 1), day(10, 10))
+		_, err := s.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
 		require.ErrorIs(t, err, cause)
 		assert.Equal(t, 0, fc.sets, "отменённый отчёт не кешируется")
 	}
@@ -316,12 +349,30 @@ func TestCachedHitSkipsInner(t *testing.T) {
 	s := NewCached(inner, fc)
 	ctx := context.Background()
 
-	_, err := s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	require.Equal(t, 1, inner.reportCalls)
 
 	// на хите даже отменённый ctx не мешает: inner не вызывается
-	_, err = s.GetReportSummary(ctx, day(10, 1), day(10, 10))
+	_, err = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, 1, inner.reportCalls)
+}
+
+func TestCachedPassesThroughCSV(t *testing.T) {
+	captureLog(t)
+	fc := newFakeCache()
+	s := NewCached(newService(), fc)
+	ctx := context.Background()
+
+	summary, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2026-10-01,еда,10\nbad,еда,1\n"), 2)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Accepted)
+	require.Len(t, summary.Errors, 1)
+	assert.Equal(t, 3, summary.Errors[0].Index)
+
+	got, err := s.ExportTransactionsCSV(ctx, testUser)
+	require.NoError(t, err)
+	assert.Equal(t, "id,date,category,amount,description\n1,2026-10-01,еда,10,\n", string(got))
+	assert.Zero(t, fc.gets+fc.sets, "CSV не читает и не пишет кеш")
 }

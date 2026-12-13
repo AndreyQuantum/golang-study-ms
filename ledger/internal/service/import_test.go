@@ -41,7 +41,7 @@ func TestImportArgumentValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sp := newSpy()
-			summary, err := sp.service().ImportTransactions(context.Background(), tc.txs, tc.workers)
+			summary, err := sp.service().ImportTransactions(context.Background(), testUser, tc.txs, tc.workers)
 			var ve *domain.ValidationError
 			require.ErrorAs(t, err, &ve)
 			assert.Equal(t, tc.field, ve.Field)
@@ -56,7 +56,7 @@ func TestImportArgumentValidation(t *testing.T) {
 func TestImportEmpty(t *testing.T) {
 	svc := newService()
 	for _, txs := range [][]domain.Transaction{nil, {}} {
-		summary, err := svc.ImportTransactions(context.Background(), txs, 4)
+		summary, err := svc.ImportTransactions(context.Background(), testUser, txs, 4)
 		require.NoError(t, err)
 		assert.Equal(t, domain.ImportSummary{Errors: []domain.ImportError{}}, summary)
 	}
@@ -66,7 +66,7 @@ func TestImportCanceledBeforeStart(t *testing.T) {
 	sp := newSpy()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	summary, err := sp.service().ImportTransactions(ctx, importTxs(5, "food", 1), 4)
+	summary, err := sp.service().ImportTransactions(ctx, testUser, importTxs(5, "food", 1), 4)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, context.Canceled))
 	assert.Zero(t, summary.Accepted+summary.Rejected)
@@ -82,14 +82,14 @@ func TestImportAcceptsAll(t *testing.T) {
 			for i := range txs {
 				txs[i].Date = time.Date(2026, 10, 1, 15, 30, 0, 0, time.UTC)
 			}
-			summary, err := svc.ImportTransactions(context.Background(), txs, workers)
+			summary, err := svc.ImportTransactions(context.Background(), testUser, txs, workers)
 			require.NoError(t, err)
 			assert.Equal(t, 50, summary.Accepted)
 			assert.Zero(t, summary.Rejected)
 			assert.NotNil(t, summary.Errors)
 			assert.Empty(t, summary.Errors)
 
-			stored, err := svc.ListTransactions(context.Background())
+			stored, err := svc.ListTransactions(context.Background(), testUser)
 			require.NoError(t, err)
 			require.Len(t, stored, 50)
 			for _, s := range stored {
@@ -102,10 +102,10 @@ func TestImportAcceptsAll(t *testing.T) {
 
 func TestImportMoreWorkersThanItems(t *testing.T) {
 	svc := newService()
-	summary, err := svc.ImportTransactions(context.Background(), importTxs(3, "food", 5), 32)
+	summary, err := svc.ImportTransactions(context.Background(), testUser, importTxs(3, "food", 5), 32)
 	require.NoError(t, err)
 	assert.Equal(t, 3, summary.Accepted)
-	stored, _ := svc.ListTransactions(context.Background())
+	stored, _ := svc.ListTransactions(context.Background(), testUser)
 	assert.Len(t, stored, 3)
 }
 
@@ -115,9 +115,9 @@ func TestImportSingleWorkerKeepsOrder(t *testing.T) {
 	for i := range txs {
 		txs[i].Description = fmt.Sprintf("item-%d", i)
 	}
-	_, err := svc.ImportTransactions(context.Background(), txs, 1)
+	_, err := svc.ImportTransactions(context.Background(), testUser, txs, 1)
 	require.NoError(t, err)
-	stored, _ := svc.ListTransactions(context.Background())
+	stored, _ := svc.ListTransactions(context.Background(), testUser)
 	require.Len(t, stored, 10)
 	for i, s := range stored {
 		assert.Equal(t, i+1, s.ID)
@@ -130,7 +130,7 @@ func TestImportRejectsInvalid(t *testing.T) {
 	txs := importTxs(6, "food", 5)
 	txs[1].Amount = -1
 	txs[4].Category = ""
-	summary, err := svc.ImportTransactions(context.Background(), txs, 4)
+	summary, err := svc.ImportTransactions(context.Background(), testUser, txs, 4)
 	require.NoError(t, err)
 	assert.Equal(t, 4, summary.Accepted)
 	assert.Equal(t, 2, summary.Rejected)
@@ -147,7 +147,7 @@ func TestImportRejectsInvalid(t *testing.T) {
 func TestImportErrorsSortedByIndex(t *testing.T) {
 	svc := newService()
 	txs := importTxs(100, "food", -1) // все невалидны, воркеры завершают в произвольном порядке
-	summary, err := svc.ImportTransactions(context.Background(), txs, 16)
+	summary, err := svc.ImportTransactions(context.Background(), testUser, txs, 16)
 	require.NoError(t, err)
 	require.Len(t, summary.Errors, 100)
 	for i, e := range summary.Errors {
@@ -158,8 +158,8 @@ func TestImportErrorsSortedByIndex(t *testing.T) {
 func TestImportBudgetExceededDeterministic(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 25}))
-	summary, err := svc.ImportTransactions(ctx, importTxs(5, "food", 10), 1)
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 25}))
+	summary, err := svc.ImportTransactions(ctx, testUser, importTxs(5, "food", 10), 1)
 	require.NoError(t, err)
 	assert.Equal(t, 2, summary.Accepted)
 	assert.Equal(t, 3, summary.Rejected)
@@ -175,7 +175,7 @@ func TestImportInternalErrorIsRejected(t *testing.T) {
 	svc := New(st.Repos(), categoryFailer{TxManager: st, bad: "broken"})
 	txs := importTxs(4, "food", 5)
 	txs[2].Category = "broken"
-	summary, err := svc.ImportTransactions(context.Background(), txs, 3)
+	summary, err := svc.ImportTransactions(context.Background(), testUser, txs, 3)
 	require.NoError(t, err)
 	assert.Equal(t, 3, summary.Accepted)
 	require.Len(t, summary.Errors, 1)
@@ -201,11 +201,11 @@ type failingAdd struct {
 	bad string
 }
 
-func (f failingAdd) Add(ctx context.Context, t domain.Transaction) (domain.Transaction, error) {
+func (f failingAdd) Add(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
 	if t.Category == f.bad {
 		return domain.Transaction{}, errors.New("boom")
 	}
-	return f.ExpenseRepository.Add(ctx, t)
+	return f.ExpenseRepository.Add(ctx, userID, t)
 }
 
 // blockingTx - domain.TxManager: первые pass вызовов WithinTx идут в memory, остальные сообщают в entered
@@ -276,7 +276,7 @@ func startImport(svc Service, ctx context.Context, txs []domain.Transaction, wor
 	}
 	ch := make(chan res, 1)
 	go func() {
-		s, err := svc.ImportTransactions(ctx, txs, workers)
+		s, err := svc.ImportTransactions(ctx, testUser, txs, workers)
 		ch <- res{s, err}
 	}()
 	return func(t *testing.T) (domain.ImportSummary, error) {
@@ -336,7 +336,7 @@ func TestImportCancelPartialSummary(t *testing.T) {
 	assert.Zero(t, summary.Rejected)
 	assert.Empty(t, summary.Errors)
 	assert.NotNil(t, summary.Errors)
-	stored, lerr := bt.inner.Repos().Expenses.List(context.Background())
+	stored, lerr := bt.inner.Repos().Expenses.List(context.Background(), testUser)
 	require.NoError(t, lerr)
 	assert.Len(t, stored, 3)
 }
@@ -357,7 +357,7 @@ func TestImportProducerStopsOnCancel(t *testing.T) {
 func TestImportNoGoroutineLeak(t *testing.T) {
 	scenarios := map[string]func(t *testing.T){
 		"success": func(t *testing.T) {
-			_, err := newService().ImportTransactions(context.Background(), importTxs(50, "food", 1), 8)
+			_, err := newService().ImportTransactions(context.Background(), testUser, importTxs(50, "food", 1), 8)
 			require.NoError(t, err)
 		},
 		"cancel mid import": func(t *testing.T) {
@@ -367,18 +367,18 @@ func TestImportNoGoroutineLeak(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				_, _ = bt.service().ImportTransactions(ctx, importTxs(100, "food", 1), 4)
+				_, _ = bt.service().ImportTransactions(ctx, testUser, importTxs(100, "food", 1), 4)
 			}()
 			bt.waitEntered(t, 2)
 			cancel()
 			<-done
 		},
 		"empty": func(t *testing.T) {
-			_, err := newService().ImportTransactions(context.Background(), nil, 4)
+			_, err := newService().ImportTransactions(context.Background(), testUser, nil, 4)
 			require.NoError(t, err)
 		},
 		"bad arguments": func(t *testing.T) {
-			_, err := newService().ImportTransactions(context.Background(), importTxs(1, "food", 1), 0)
+			_, err := newService().ImportTransactions(context.Background(), testUser, importTxs(1, "food", 1), 0)
 			require.Error(t, err)
 		},
 	}
@@ -401,15 +401,15 @@ func TestImportConcurrentRespectsLimit(t *testing.T) {
 	for range 20 {
 		svc := newService()
 		ctx := context.Background()
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
-		summary, err := svc.ImportTransactions(ctx, importTxs(20, "food", 10), 8)
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+		summary, err := svc.ImportTransactions(ctx, testUser, importTxs(20, "food", 10), 8)
 		require.NoError(t, err)
 		assert.Equal(t, 10, summary.Accepted)
 		assert.Equal(t, 10, summary.Rejected)
 		for _, e := range summary.Errors {
 			assert.ErrorIs(t, e, domain.ErrBudgetExceeded)
 		}
-		stored, err := svc.ListTransactions(ctx)
+		stored, err := svc.ListTransactions(ctx, testUser)
 		require.NoError(t, err)
 		var sum float64
 		for _, s := range stored {
@@ -422,13 +422,13 @@ func TestImportConcurrentRespectsLimit(t *testing.T) {
 func TestImportMixedCategories(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 50}))
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "taxi", Limit: 30}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 50}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "taxi", Limit: 30}))
 	var txs []domain.Transaction
 	txs = append(txs, importTxs(10, "food", 10)...)  // принято 5
 	txs = append(txs, importTxs(10, "taxi", 10)...)  // принято 3
 	txs = append(txs, importTxs(10, "games", 10)...) // без лимита, принято 10
-	summary, err := svc.ImportTransactions(ctx, txs, 32)
+	summary, err := svc.ImportTransactions(ctx, testUser, txs, 32)
 	require.NoError(t, err)
 	assert.Equal(t, 18, summary.Accepted)
 	assert.Equal(t, 12, summary.Rejected)

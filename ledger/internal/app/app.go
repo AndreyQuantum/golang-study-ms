@@ -11,13 +11,12 @@ import (
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/cache"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/db"
-	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/memory"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/pg"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/service"
 )
 
-// New подключается к PostgreSQL и Redis (настройки из окружения), проверяет оба соединения через ctx
-// и возвращает сервис и функцию закрытия ресурсов. Миграции не запускаются: схема должна быть применена (goose up).
+// New подключается к PostgreSQL и Redis (настройки из окружения), проверяет соединение с PostgreSQL через ctx
+// и возвращает сервис и функцию закрытия ресурсов. Недоступный Redis не ошибка: предупреждение в лог и работа без кеша. Миграции не запускаются: схема должна быть применена (goose up).
 // При ошибке возвращает nil, nil, err и закрывает всё, что успело открыться.
 func New(ctx context.Context) (service.Service, func() error, error) {
 	dsn := db.DSNFromEnv()
@@ -32,12 +31,13 @@ func New(ctx context.Context) (service.Service, func() error, error) {
 		_ = pool.Close()
 		return nil, nil, fmt.Errorf("redis config: %w", err)
 	}
-	c, err := cache.New(ctx, cfg)
-	if err != nil {
-		_ = pool.Close()
-		return nil, nil, fmt.Errorf("connect to Redis: %w", err)
+	// Redis - только кеш: без него сервис работает с базой, а клиент сам подключится, когда Redis появится.
+	c := cache.New(cfg)
+	if err := c.Ping(ctx); err != nil {
+		log.Printf("WARNING: Redis unavailable at startup, running without cache until it is back: %v", err)
+	} else {
+		log.Printf("connected to Redis (%s, db %d)", cfg.Addr, cfg.DB)
 	}
-	log.Printf("connected to Redis (%s, db %d)", cfg.Addr, cfg.DB)
 
 	st := pg.New(pool)
 	svc := service.NewCached(service.New(st.Repos(), st), c)
@@ -51,10 +51,4 @@ func New(ctx context.Context) (service.Service, func() error, error) {
 		return err
 	}
 	return svc, closeFn, nil
-}
-
-// NewInMemory собирает сервис на репозиториях в памяти, без кеша: для тестов и демо без БД.
-func NewInMemory() service.Service {
-	st := memory.New()
-	return service.New(st.Repos(), st)
 }

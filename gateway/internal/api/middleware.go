@@ -17,11 +17,33 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+// logFields - данные для строки лога, которые узнают внутренние middleware (сейчас - id пользователя от RequireJWT).
+// Logging стоит снаружи и не видит контекст, который создают внутренние слои, поэтому кладёт в контекст
+// указатель на logFields, а RequireJWT его заполняет. Запрос обслуживается одной горутиной, мьютекс не нужен.
+type logFields struct {
+	userID int64
+}
+
+type logFieldsKey struct{}
+
+// setLogUser сообщает Logging id пользователя текущего запроса (если запрос идёт через Logging).
+func setLogUser(ctx context.Context, userID int64) {
+	if lf, ok := ctx.Value(logFieldsKey{}).(*logFields); ok {
+		lf.userID = userID
+	}
+}
+
+// Logging пишет строку "METHOD path status duration" и, если запрос прошёл проверку JWT, " user=<id>".
 func Logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r)
+		lf := &logFields{}
+		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), logFieldsKey{}, lf)))
+		if lf.userID != 0 {
+			log.Printf("%s %s %d %s user=%d", r.Method, r.URL.Path, rec.status, time.Since(start), lf.userID)
+			return
+		}
 		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start))
 	})
 }

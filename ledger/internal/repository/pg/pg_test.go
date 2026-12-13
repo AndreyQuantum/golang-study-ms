@@ -35,19 +35,20 @@ func newRepos(t *testing.T) (domain.Repos, domain.TxManager) {
 func TestBudgetRepository(t *testing.T)  { repotest.RunBudgetSuite(t, newRepos) }
 func TestExpenseRepository(t *testing.T) { repotest.RunExpenseSuite(t, newRepos) }
 func TestTxManager(t *testing.T)         { repotest.RunTxSuite(t, newRepos) }
+func TestIsolation(t *testing.T)         { repotest.RunIsolationSuite(t, newRepos) }
 
 func TestWithinTxRollbackOnError(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
 
 	err := s.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
-		_, err := r.Expenses.Add(ctx, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)})
+		_, err := r.Expenses.Add(ctx, 1, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
 		return domain.ErrBudgetExceeded
 	})
 	assert.ErrorIs(t, err, domain.ErrBudgetExceeded)
 
-	list, err := s.Repos().Expenses.List(ctx)
+	list, err := s.Repos().Expenses.List(ctx, 1)
 	require.NoError(t, err)
 	assert.Empty(t, list)
 }
@@ -55,14 +56,14 @@ func TestWithinTxRollbackOnError(t *testing.T) {
 func TestGetByCategoryForUpdateBlocksSecondTx(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	require.NoError(t, s.Repos().Budgets.Upsert(ctx, domain.Budget{Category: "food", Limit: 100}))
+	require.NoError(t, s.Repos().Budgets.Upsert(ctx, 1, domain.Budget{Category: "food", Limit: 100}))
 
 	locked := make(chan struct{})
 	released := make(chan time.Time, 1)
 	done := make(chan error, 1)
 	go func() {
 		done <- s.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
-			if _, err := r.Budgets.GetByCategoryForUpdate(ctx, "food"); err != nil {
+			if _, err := r.Budgets.GetByCategoryForUpdate(ctx, 1, "food"); err != nil {
 				return err
 			}
 			close(locked)
@@ -75,7 +76,7 @@ func TestGetByCategoryForUpdateBlocksSecondTx(t *testing.T) {
 
 	var acquired time.Time
 	err := s.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
-		_, err := r.Budgets.GetByCategoryForUpdate(ctx, "food")
+		_, err := r.Budgets.GetByCategoryForUpdate(ctx, 1, "food")
 		acquired = time.Now()
 		return err
 	})
@@ -90,10 +91,10 @@ func TestSumByCategoryNumeric(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
 	for range 3 {
-		_, err := s.Repos().Expenses.Add(ctx, domain.Transaction{Amount: 0.10, Category: "food", Date: day(10, 1)})
+		_, err := s.Repos().Expenses.Add(ctx, 1, domain.Transaction{Amount: 0.10, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
 	}
-	sum, err := s.Repos().Expenses.SumByCategory(ctx, "food")
+	sum, err := s.Repos().Expenses.SumByCategory(ctx, 1, "food")
 	require.NoError(t, err)
 	assert.Equal(t, domain.Money(30), sum)
 }
@@ -108,10 +109,10 @@ func TestTotalsByCategoryInterval(t *testing.T) {
 		{Amount: 999, Category: "food", Date: day(9, 30)},
 		{Amount: 999, Category: "health", Date: day(10, 11)},
 	} {
-		_, err := s.Repos().Expenses.Add(ctx, tx)
+		_, err := s.Repos().Expenses.Add(ctx, 1, tx)
 		require.NoError(t, err)
 	}
-	got, err := s.Repos().Expenses.TotalsByCategory(ctx, day(10, 1), day(10, 10))
+	got, err := s.Repos().Expenses.TotalsByCategory(ctx, 1, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, []domain.CategoryTotal{
 		{Category: "food", Total: 150.30},
@@ -122,7 +123,7 @@ func TestTotalsByCategoryInterval(t *testing.T) {
 func TestAddNullDescription(t *testing.T) {
 	s, pool := newStore(t)
 	ctx := context.Background()
-	_, err := s.Repos().Expenses.Add(ctx, domain.Transaction{Amount: 1, Category: "a", Date: day(10, 1)})
+	_, err := s.Repos().Expenses.Add(ctx, 1, domain.Transaction{Amount: 1, Category: "a", Date: day(10, 1)})
 	require.NoError(t, err)
 
 	var isNull bool
@@ -139,11 +140,11 @@ func TestListOrderDateDescIDDesc(t *testing.T) {
 		{Amount: 3, Category: "b", Description: "third", Date: day(10, 3)},
 		{Amount: 4, Category: "b", Date: day(10, 2)},
 	} {
-		_, err := s.Repos().Expenses.Add(ctx, tx)
+		_, err := s.Repos().Expenses.Add(ctx, 1, tx)
 		require.NoError(t, err)
 	}
 
-	got, err := s.Repos().Expenses.List(ctx)
+	got, err := s.Repos().Expenses.List(ctx, 1)
 	require.NoError(t, err)
 	require.Len(t, got, 4)
 	assert.Equal(t, []int{3, 2, 4, 1}, []int{got[0].ID, got[1].ID, got[2].ID, got[3].ID})
@@ -162,9 +163,9 @@ func TestReportQueriesExpiredContext(t *testing.T) {
 	defer cancel()
 	<-ctx.Done()
 
-	_, err := s.Repos().Expenses.Categories(ctx, day(10, 1), day(10, 31))
+	_, err := s.Repos().Expenses.Categories(ctx, 1, day(10, 1), day(10, 31))
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	_, err = s.Repos().Expenses.SumByCategoryBetween(ctx, "food", day(10, 1), day(10, 31))
+	_, err = s.Repos().Expenses.SumByCategoryBetween(ctx, 1, "food", day(10, 1), day(10, 31))
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -197,11 +198,11 @@ func TestReportQueriesCancelMidQuery(t *testing.T) {
 
 	calls := map[string]func(ctx context.Context) error{
 		"Categories": func(ctx context.Context) error {
-			_, err := s.Repos().Expenses.Categories(ctx, day(10, 1), day(10, 31))
+			_, err := s.Repos().Expenses.Categories(ctx, 1, day(10, 1), day(10, 31))
 			return err
 		},
 		"SumByCategoryBetween": func(ctx context.Context) error {
-			_, err := s.Repos().Expenses.SumByCategoryBetween(ctx, "food", day(10, 1), day(10, 31))
+			_, err := s.Repos().Expenses.SumByCategoryBetween(ctx, 1, "food", day(10, 1), day(10, 31))
 			return err
 		},
 	}
@@ -223,3 +224,5 @@ func TestReportQueriesCancelMidQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestMonthlyBudget(t *testing.T) { repotest.RunMonthlyBudgetSuite(t, newRepos) }

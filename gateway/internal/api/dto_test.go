@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -82,4 +83,58 @@ func TestNewReportSummaryResponse(t *testing.T) {
 	empty := NewReportSummaryResponse(ledger.ReportSummary{})
 	assert.NotNil(t, empty.Categories)
 	assert.Empty(t, empty.Categories)
+}
+
+func ptr(v float64) *float64 { return &v }
+
+func TestNewReportSummaryResponseBudgetFields(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   ledger.CategoryTotal
+		want string
+	}{
+		{"with budget", ledger.CategoryTotal{Category: "еда", Total: 450, Budget: ptr(500), PercentOfBudget: ptr(90)},
+			`{"category":"еда","total":450,"budget":500,"percent_of_budget":90}`},
+		{"budget without spending keeps zeros", ledger.CategoryTotal{Category: "кино", Total: 0, Budget: ptr(100), PercentOfBudget: ptr(0)},
+			`{"category":"кино","total":0,"budget":100,"percent_of_budget":0}`},
+		{"over budget", ledger.CategoryTotal{Category: "такси", Total: 150, Budget: ptr(100), PercentOfBudget: ptr(150)},
+			`{"category":"такси","total":150,"budget":100,"percent_of_budget":150}`},
+		{"no budget omits fields", ledger.CategoryTotal{Category: "такси", Total: 10},
+			`{"category":"такси","total":10}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := NewReportSummaryResponse(ledger.ReportSummary{Categories: []ledger.CategoryTotal{tt.in}})
+			require.Len(t, got.Categories, 1)
+			b, err := json.Marshal(got.Categories[0])
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(b))
+		})
+	}
+}
+
+func TestNewReportSummaryResponseDoesNotAliasLedgerValues(t *testing.T) {
+	t.Parallel()
+	budget, pct := 500.0, 90.0
+	got := NewReportSummaryResponse(ledger.ReportSummary{Categories: []ledger.CategoryTotal{
+		{Category: "еда", Total: 450, Budget: &budget, PercentOfBudget: &pct}}})
+	budget, pct = 1, 1
+	assert.Equal(t, 500.0, *got.Categories[0].Budget)
+	assert.Equal(t, 90.0, *got.Categories[0].PercentOfBudget)
+}
+
+// Форма отчёта из контракта итогового проекта.
+func TestReportSummaryResponseContractJSON(t *testing.T) {
+	t.Parallel()
+	got := NewReportSummaryResponse(ledger.ReportSummary{From: "2025-09-01", To: "2025-09-30", Total: 460,
+		Categories: []ledger.CategoryTotal{
+			{Category: "еда", Total: 450, Budget: ptr(500), PercentOfBudget: ptr(90)},
+			{Category: "такси", Total: 10},
+		}})
+	b, err := json.Marshal(got)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"from":"2025-09-01","to":"2025-09-30","total":460,"categories":[
+		{"category":"еда","total":450,"budget":500,"percent_of_budget":90},{"category":"такси","total":10}]}`, string(b))
 }

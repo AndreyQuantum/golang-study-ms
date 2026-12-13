@@ -58,3 +58,22 @@ func TestParseBudgets_ReadError(t *testing.T) {
 		t.Fatalf("err = %v, want wrapping %v", err, readErr)
 	}
 }
+
+func TestParseBudgets_NullAndTrailingData(t *testing.T) {
+	t.Parallel()
+	for name, input := range map[string]string{
+		"null":          `null`,
+		"trailing text": `[{"category":"food","limit":10}] garbage`,
+		"second array":  `[] []`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := ParseBudgets(strings.NewReader(input)); err == nil {
+				t.Fatalf("ParseBudgets(%q): want error", input)
+			}
+		})
+	}
+	if _, err := ParseBudgets(strings.NewReader("[]\n  ")); err != nil {
+		t.Fatalf("trailing whitespace must be accepted: %v", err)
+	}
+}

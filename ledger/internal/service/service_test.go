@@ -28,12 +28,12 @@ func TestValidationDoesNotTouchRepositories(t *testing.T) {
 	svc := sp.service()
 	ctx := context.Background()
 
-	_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: -1, Category: "food", Date: day(10, 1)})
+	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: -1, Category: "food", Date: day(10, 1)})
 	var ve *domain.ValidationError
 	require.ErrorAs(t, err, &ve)
 	assert.Equal(t, "amount must be positive", ve.Message)
 
-	err = svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 0})
+	err = svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 0})
 	require.ErrorAs(t, err, &ve)
 	assert.Equal(t, "limit must be positive", ve.Message)
 
@@ -45,52 +45,52 @@ func TestAddTransactionLimit(t *testing.T) {
 
 	t.Run("within limit", func(t *testing.T) {
 		svc := newService()
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 5000}))
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 3000, Category: "food", Date: day(10, 1)})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 5000}))
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 3000, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
 	})
 
 	t.Run("exactly at limit with float noise", func(t *testing.T) {
 		svc := newService()
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 0.3}))
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 0.1, Category: "food", Date: day(10, 1)})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 0.3}))
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 0.1, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 0.2, Category: "food", Date: day(10, 1)})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 0.2, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 0.01, Category: "food", Date: day(10, 1)})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 0.01, Category: "food", Date: day(10, 1)})
 		assert.ErrorIs(t, err, domain.ErrBudgetExceeded)
 	})
 
 	t.Run("exceeded is not saved", func(t *testing.T) {
 		svc := newService()
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 5000}))
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 3000, Category: "food", Date: day(10, 1)})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 5000}))
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 3000, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 2500, Category: "food", Date: day(10, 1)})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 2500, Category: "food", Date: day(10, 1)})
 		require.ErrorIs(t, err, domain.ErrBudgetExceeded)
 		for _, part := range []string{`category "food"`, "limit 5000.00", "spent 3000.00", "new 2500.00"} {
 			assert.Contains(t, err.Error(), part)
 		}
-		list, err := svc.ListTransactions(ctx)
+		list, err := svc.ListTransactions(ctx, testUser)
 		require.NoError(t, err)
 		assert.Len(t, list, 1)
 	})
 
 	t.Run("category without budget", func(t *testing.T) {
 		svc := newService()
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1e6, Category: "other", Date: day(10, 1)})
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1e6, Category: "other", Date: day(10, 1)})
 		assert.NoError(t, err)
 	})
 
 	t.Run("raised limit lets it pass", func(t *testing.T) {
 		svc := newService()
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 100, Category: "food", Date: day(10, 1)})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 100, Category: "food", Date: day(10, 1)})
 		require.NoError(t, err)
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "food", Date: day(10, 1)})
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 50, Category: "food", Date: day(10, 1)})
 		require.ErrorIs(t, err, domain.ErrBudgetExceeded)
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 200}))
-		_, err = svc.AddTransaction(ctx, domain.Transaction{Amount: 50, Category: "food", Date: day(10, 1)})
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 200}))
+		_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 50, Category: "food", Date: day(10, 1)})
 		assert.NoError(t, err)
 	})
 }
@@ -99,7 +99,7 @@ func TestAddTransactionNormalizes(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
 
-	saved, err := svc.AddTransaction(ctx, domain.Transaction{
+	saved, err := svc.AddTransaction(ctx, testUser, domain.Transaction{
 		Amount: 10.005, Category: "food", Description: "x",
 		Date: time.Date(2026, 10, 1, 15, 30, 0, 0, time.FixedZone("x", 3*3600)),
 	})
@@ -112,7 +112,7 @@ func TestAddTransactionNormalizes(t *testing.T) {
 func TestAddTransactionSequentialIDs(t *testing.T) {
 	svc := newService()
 	for want := 1; want <= 3; want++ {
-		saved, err := svc.AddTransaction(context.Background(), domain.Transaction{Amount: 1, Category: "x", Date: day(10, 1)})
+		saved, err := svc.AddTransaction(context.Background(), testUser, domain.Transaction{Amount: 1, Category: "x", Date: day(10, 1)})
 		require.NoError(t, err)
 		assert.Equal(t, want, saved.ID)
 	}
@@ -122,17 +122,17 @@ func TestAddTransactionIsAtomic(t *testing.T) {
 	sp := newSpy()
 	svc := sp.service()
 	ctx := context.Background()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "food", Limit: 100}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 	sp.reset()
 
-	_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
+	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
 	require.NoError(t, err)
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	want := []call{
 		{"Budgets.GetByCategoryForUpdate", true},
-		{"Expenses.SumByCategory", true},
+		{"Expenses.SumByCategoryBetween", true},
 		{"Expenses.Add", true},
 	}
 	assert.Equal(t, want, sp.calls, "блокировка, затем сумма, затем вставка, всё внутри транзакции")
@@ -141,7 +141,7 @@ func TestAddTransactionIsAtomic(t *testing.T) {
 func TestAddTransactionWithoutBudgetStillInTx(t *testing.T) {
 	sp := newSpy()
 	svc := sp.service()
-	_, err := svc.AddTransaction(context.Background(), domain.Transaction{Amount: 10, Category: "free", Date: day(10, 1)})
+	_, err := svc.AddTransaction(context.Background(), testUser, domain.Transaction{Amount: 10, Category: "free", Date: day(10, 1)})
 	require.NoError(t, err)
 
 	sp.mu.Lock()
@@ -153,8 +153,8 @@ func TestAddTransactionWithoutBudgetStillInTx(t *testing.T) {
 func TestConcurrentAddRespectsLimit(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "a", Limit: 30}))
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "b", Limit: 10}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "a", Limit: 30}))
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "b", Limit: 10}))
 
 	var (
 		wg   sync.WaitGroup
@@ -171,7 +171,7 @@ func TestConcurrentAddRespectsLimit(t *testing.T) {
 			if i%2 == 1 {
 				cat = "b"
 			}
-			_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1, Category: cat, Date: day(10, 1)})
+			_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: cat, Date: day(10, 1)})
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -189,7 +189,7 @@ func TestConcurrentAddRespectsLimit(t *testing.T) {
 	assert.Equal(t, 30, okA)
 	assert.Equal(t, 10, okB)
 
-	list, err := svc.ListTransactions(ctx)
+	list, err := svc.ListTransactions(ctx, testUser)
 	require.NoError(t, err)
 	assert.Len(t, list, 40)
 }
@@ -199,14 +199,14 @@ func TestCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1, Category: "x", Date: day(10, 1)})
+	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "x", Date: day(10, 1)})
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.ErrorIs(t, svc.SetBudget(ctx, domain.Budget{Category: "x", Limit: 1}), context.Canceled)
+	assert.ErrorIs(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "x", Limit: 1}), context.Canceled)
 
-	list, err := svc.ListTransactions(context.Background())
+	list, err := svc.ListTransactions(context.Background(), testUser)
 	require.NoError(t, err)
 	assert.Empty(t, list)
-	budgets, err := svc.ListBudgets(context.Background())
+	budgets, err := svc.ListBudgets(context.Background(), testUser)
 	require.NoError(t, err)
 	assert.Empty(t, budgets)
 }
@@ -215,33 +215,33 @@ func TestBudgets(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
 
-	got, err := svc.ListBudgets(ctx)
+	got, err := svc.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
 	assert.NotNil(t, got)
 	assert.Empty(t, got)
 
 	for _, c := range []string{"яблоки", "авто", "быт"} {
-		require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: c, Limit: 1}))
+		require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: c, Limit: 1}))
 	}
-	require.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "авто", Limit: 2}))
-	got, err = svc.ListBudgets(ctx)
+	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "авто", Limit: 2}))
+	got, err = svc.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{Category: "авто", Limit: 2}, {Category: "быт", Limit: 1}, {Category: "яблоки", Limit: 1}}, got)
+	assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "авто", Limit: 2}, {UserID: testUser, Category: "быт", Limit: 1}, {UserID: testUser, Category: "яблоки", Limit: 1}}, got)
 }
 
 func TestListTransactions(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
-	got, err := svc.ListTransactions(ctx)
+	got, err := svc.ListTransactions(ctx, testUser)
 	require.NoError(t, err)
 	assert.NotNil(t, got)
 	assert.Empty(t, got)
 
 	for _, c := range []string{"a", "b"} {
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 1, Category: c, Date: day(10, 1)})
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: c, Date: day(10, 1)})
 		require.NoError(t, err)
 	}
-	got, err = svc.ListTransactions(ctx)
+	got, err = svc.ListTransactions(ctx, testUser)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, []string{"a", "b"}, []string{got[0].Category, got[1].Category})
@@ -257,14 +257,14 @@ func seeded(t *testing.T) Service {
 		{Amount: 999, Category: "food", Date: day(9, 30)},
 		{Amount: 999, Category: "health", Date: day(10, 11)},
 	} {
-		_, err := svc.AddTransaction(context.Background(), tx)
+		_, err := svc.AddTransaction(context.Background(), testUser, tx)
 		require.NoError(t, err)
 	}
 	return svc
 }
 
 func TestGetReportSummary(t *testing.T) {
-	got, err := seeded(t).GetReportSummary(context.Background(), day(10, 1), day(10, 10))
+	got, err := seeded(t).GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, domain.ReportSummary{
 		From:  "2026-10-01",
@@ -279,11 +279,11 @@ func TestGetReportSummary(t *testing.T) {
 
 func TestGetReportSummarySingleDayAndEmpty(t *testing.T) {
 	svc := seeded(t)
-	got, err := svc.GetReportSummary(context.Background(), day(10, 5), day(10, 5))
+	got, err := svc.GetReportSummary(context.Background(), testUser, day(10, 5), day(10, 5))
 	require.NoError(t, err)
 	assert.Equal(t, 30.0, got.Total)
 
-	empty, err := newService().GetReportSummary(context.Background(), day(10, 1), day(10, 31))
+	empty, err := newService().GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	assert.NotNil(t, empty.Categories)
 	assert.Empty(t, empty.Categories)
@@ -294,10 +294,10 @@ func TestGetReportSummaryRoundsToCents(t *testing.T) {
 	svc := newService()
 	ctx := context.Background()
 	for range 3 {
-		_, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 0.1, Category: "a", Date: day(10, 1)})
+		_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 0.1, Category: "a", Date: day(10, 1)})
 		require.NoError(t, err)
 	}
-	got, err := svc.GetReportSummary(ctx, day(10, 1), day(10, 1))
+	got, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 1))
 	require.NoError(t, err)
 	assert.Equal(t, 0.3, got.Total)
 	assert.Equal(t, 0.3, got.Categories[0].Total)
@@ -317,7 +317,7 @@ func TestGetReportSummaryValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := svc.GetReportSummary(context.Background(), tt.from, tt.to)
+			_, err := svc.GetReportSummary(context.Background(), testUser, tt.from, tt.to)
 			var ve *domain.ValidationError
 			require.ErrorAs(t, err, &ve)
 			assert.Equal(t, tt.wantMsg, ve.Message)
@@ -326,6 +326,6 @@ func TestGetReportSummaryValidation(t *testing.T) {
 	assert.Empty(t, sp.names())
 
 	// разное время суток в один день - это не "from после to"
-	_, err := svc.GetReportSummary(context.Background(), day(10, 1).Add(20*time.Hour), day(10, 1).Add(time.Hour))
+	_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1).Add(20*time.Hour), day(10, 1).Add(time.Hour))
 	assert.NoError(t, err)
 }
