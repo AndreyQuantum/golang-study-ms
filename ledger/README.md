@@ -117,6 +117,8 @@ go run ./cmd/demo -seed budgets.json -demo
 
 Сервер (`internal/grpcserver`) переводит сообщения в доменные типы (`internal/grpcconv`), вызывает `ledger.Service` и переводит ошибки в коды:
 
+Первым в цепочке unary-интерсепторов стоит `recoveryInterceptor` (`internal/grpcserver/recovery.go`): паника обработчика пишется в лог со стеком, клиент получает `INTERNAL` с текстом `internal error`, сервер продолжает работать.
+
 | Ошибка сервиса | Код gRPC | Сообщение |
 |----------------|----------|-----------|
 | `*ValidationError` (в том числе неверная дата в запросе) | `INVALID_ARGUMENT` | текст ошибки; поле - в деталях `google.rpc.BadRequest` |
