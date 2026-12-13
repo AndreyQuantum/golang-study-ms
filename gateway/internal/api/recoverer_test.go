@@ -108,3 +108,23 @@ func TestNewRouterRecoversHandlerPanic(t *testing.T) {
 	assert.Contains(t, buf.String(), "panic: boom")
 	assert.Contains(t, buf.String(), "GET /api/budgets 500")
 }
+
+// Если ответ уже начат, Recoverer не дописывает 500 и JSON в тело, а только логирует панику.
+func TestRecovererAfterResponseStarted(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	h := Recoverer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("part"))
+		panic("boom")
+	}))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/x", nil))
+
+	assert.Equal(t, http.StatusAccepted, rr.Code)
+	assert.Equal(t, "part", rr.Body.String())
+	assert.Contains(t, buf.String(), "panic: boom")
+}
