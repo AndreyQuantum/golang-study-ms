@@ -2,7 +2,7 @@
 
 Автор: Андрей Зеленцов. Итоговый проект дисциплины по выбору «Язык Go»; часть по нереляционным базам данных (Redis) - в разделе [Redis](#redis-экзамен-нереляционные-базы-данных). Репозиторий: golang-study-ms.
 
-Итоговый проект курса «Язык Go»: сервис учёта личных финансов из трёх Go-сервисов. Траты и бюджеты по категориям, отчёт за период
+Сервис учёта личных финансов из трёх Go-сервисов. Траты и бюджеты по категориям, отчёт за период
 с процентом использования бюджета, пакетный импорт, импорт и экспорт CSV, регистрация и вход по JWT, Google-таблица как клиент API.
 
 | Сервис    | Что делает |
@@ -92,7 +92,7 @@ auth/
 gateway/
   main.go, grpcconn.go         конфигурация из env, gRPC-клиенты ledger и auth, HTTP-сервер, graceful shutdown
   api/                         openapi.yaml, встроенная статика Swagger UI (swagger-ui-dist, без CDN)
-  internal/api/                роутер, handlers, DTO, middleware (логирование, Content-Type, таймаут, JWT), auth, bulk, CSV, /ready, Swagger
+  internal/api/                роутер, handlers, DTO, middleware (логирование, Content-Type, recover, таймаут, JWT), auth, bulk, CSV, /ready, Swagger
   README_DEPLOY.md             развертывание на VM и временный публичный адрес
   Dockerfile
 ```
@@ -430,7 +430,7 @@ curl -X POST "http://localhost:8080/api/transactions/import?workers=1" -H "Autho
 
 ## Redis (экзамен «Нереляционные базы данных»)
 
-Кеш подключён в ledger декоратором `service.NewCached` ([ledger/internal/service/cached.go](ledger/internal/service/cached.go)) поверх обычного сервиса; Gateway не менялся.
+Кеш подключён в ledger декоратором `service.NewCached` ([ledger/internal/service/cached.go](ledger/internal/service/cached.go)) поверх обычного сервиса; Gateway для кеша не менялся.
 
 | Требование задания | Как сделано | Где в коде |
 |--------------------|-------------|------------|
@@ -464,7 +464,9 @@ docker compose logs ledger | grep -E 'connected to Redis|cache (hit|miss)'
 ```
 
 Первый запрос даёт `cache miss report:summary:1:2025-09-01:2025-09-30`, второй - `cache hit ...`. Содержимое Redis (если задан `REDIS_PASSWORD`,
-добавьте `-a "$REDIS_PASSWORD"` после `redis-cli`):
+добавьте `-a "$REDIS_PASSWORD"` после `redis-cli`). В командах ниже `1` - id первого зарегистрированного
+пользователя (см. быстрый старт); `docker compose exec redis` относится к стенду compose, а для варианта `docker run` выше используйте
+`docker exec cashcraft-redis redis-cli ...`, логи `cache hit/miss` тогда идут в терминал, где запущен ledger:
 
 ```sh
 docker compose exec redis redis-cli --scan --pattern 'report:summary:*'
@@ -476,9 +478,9 @@ curl -s -X POST localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" -H 
 docker compose exec redis redis-cli EXISTS budgets:1                                   # 0: ключ сброшен после SetBudget
 ```
 
-**Тесты кеша** работают без настоящего Redis (miniredis): [ledger/internal/cache/cache_test.go](ledger/internal/cache/cache_test.go) (клиент: конфигурация,
-JSON, TTL, `Delete`, недоступный сервер) и [ledger/internal/service/cached_test.go](ledger/internal/service/cached_test.go),
-[cached_invalidate_test.go](ledger/internal/service/cached_invalidate_test.go) (miss/hit, ключи по интервалам, сброс после записей, деградация без Redis).
+**Тесты кеша** работают без настоящего Redis (на miniredis и in-memory fakeCache): [ledger/internal/cache/cache_test.go](ledger/internal/cache/cache_test.go) (miniredis; клиент: конфигурация,
+JSON, TTL, `Delete`, `DeleteByPrefix` - `SCAN` пачками, пустой префикс, недоступный сервер) и [ledger/internal/service/cached_test.go](ledger/internal/service/cached_test.go)
+(fakeCache), [cached_invalidate_test.go](ledger/internal/service/cached_invalidate_test.go) (частично miniredis; miss/hit, ключи по интервалам, сброс после записей, деградация без Redis).
 Запуск: `cd ledger && go test ./internal/cache/ -v && go test ./internal/service/ -run Cached -v`.
 
 ## Тесты и покрытие
