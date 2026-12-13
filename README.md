@@ -77,7 +77,7 @@ ledger/
   internal/grpcconv/           доменные типы <-> сообщения ledger.v1 (общий для сервера и клиента)
   internal/app/                сборка: окружение, PostgreSQL, Redis, миграции
   internal/{db,cache,testdb}/  pgx, go-redis, хелперы интеграционных тестов
-  migrations/                  SQL-миграции goose (00001 budgets, 00002 expenses, 00003 user_id), встроены в бинарь (embed)
+  migrations/                  SQL-миграции goose (00001 budgets, 00002 expenses, 00003 user_id, 00004 amount > 0), встроены в бинарь (embed)
   cmd/ledger/                  gRPC-сервер ledger (-migrate)
   cmd/healthcheck/             проверка grpc.health.v1 для healthcheck контейнеров ledger и auth
   cmd/demo/                    демо-программа ранних ДЗ (работает с базой напрямую, без gRPC; бюджеты - LoadBudgets из budgets.json)

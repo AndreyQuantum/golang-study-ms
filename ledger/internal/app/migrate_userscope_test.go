@@ -78,3 +78,48 @@ func TestMigration00003KeepsDataAndRollsBack(t *testing.T) {
 	_, err = pool.ExecContext(ctx, `INSERT INTO budgets (category, limit_amount) VALUES ('food', 5)`)
 	require.Error(t, err, "уникальность по category восстановлена")
 }
+
+// TestMigration00004AmountPositive: после миграции сумма трат строго положительна, откат возвращает amount <> 0.
+func TestMigration00004AmountPositive(t *testing.T) {
+	admin := testdb.Open(t)
+	ctx := context.Background()
+	name := fmt.Sprintf("ledger_amountpos_%d", time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
+		t.Skipf("нельзя создать временную базу: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)
+	})
+	u, err := url.Parse(os.Getenv("LEDGER_TEST_DATABASE_URL"))
+	require.NoError(t, err)
+	u.Path = "/" + name
+
+	pool, err := db.Open(ctx, u.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+	provider, err := goose.NewProvider(goose.DialectPostgres, pool, migrations.FS, goose.WithDisableGlobalRegistry(true))
+	require.NoError(t, err)
+
+	insert := func(amount string) error {
+		_, err := pool.ExecContext(ctx, `INSERT INTO expenses (user_id, amount, category, date) VALUES (1, `+amount+`, 'food', '2026-10-01')`)
+		return err
+	}
+
+	_, err = provider.UpTo(ctx, 3)
+	require.NoError(t, err)
+	require.NoError(t, insert("-5"), "до 00004 отрицательная сумма проходит")
+	require.Error(t, insert("0"))
+	_, err = pool.ExecContext(ctx, `DELETE FROM expenses`)
+	require.NoError(t, err)
+
+	_, err = provider.UpTo(ctx, 4)
+	require.NoError(t, err)
+	require.Error(t, insert("-5"))
+	require.Error(t, insert("0"))
+	require.NoError(t, insert("5"))
+
+	_, err = provider.DownTo(ctx, 3)
+	require.NoError(t, err)
+	require.NoError(t, insert("-5"), "откат вернул amount <> 0")
+	require.Error(t, insert("0"))
+}

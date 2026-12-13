@@ -42,9 +42,9 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
 goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 ```
 
-Команды выполняются из корня репозитория (или `make migrate-up` / `make migrate-down`, они берут базу из `.env`). Миграции: `00001_create_budgets`, `00002_create_expenses`
-и `00003_user_scope` (колонка `user_id` в обеих таблицах, бюджет уникален по `(user_id, category)`). Таблицы: `budgets` (`limit_amount > 0`) и `expenses`
-(`amount <> 0`, индекс `expenses_user_category_date_idx` по `(user_id, category, date)`).
+Команды выполняются из корня репозитория (или `make migrate-up` / `make migrate-down`, они берут базу из `.env`). Миграции: `00001_create_budgets`, `00002_create_expenses`,
+`00003_user_scope` (колонка `user_id` в обеих таблицах, бюджет уникален по `(user_id, category)`) и `00004_amount_positive` (`amount > 0` вместо `amount <> 0`). Таблицы: `budgets` (`limit_amount > 0`) и `expenses`
+(`amount > 0`, индекс `expenses_user_category_date_idx` по `(user_id, category, date)`).
 
 Те же файлы встроены в бинарь: `migrations/embed.go` (`//go:embed *.sql`, `var FS embed.FS`). Без goose CLI схему применяет
 `ledgerapp.Migrate(ctx)`: DSN берётся из того же окружения, что у `ledgerapp.New` (`DATABASE_URL` или `DB_*`), миграции применяет библиотека goose

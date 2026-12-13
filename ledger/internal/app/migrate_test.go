@@ -18,7 +18,7 @@ import (
 )
 
 // latestVersion - номер последней встроенной миграции.
-const latestVersion = 3
+const latestVersion = 4
 
 func TestMigrateBadDatabase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -51,7 +51,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	tables, after := schemaSnapshot(t, pool)
 	assert.EqualValues(t, latestVersion, after)
 	assert.Subset(t, tables, []string{"budgets", "expenses", "goose_db_version"})
-	assert.Contains(t, buf.String(), "migrations: database is up to date (version 3)")
+	assert.Contains(t, buf.String(), "migrations: database is up to date (version 4)")
 }
 
 // TestMigrateFreshDatabase применяет миграции к новой пустой базе рядом с тестовой и удаляет её после теста.
@@ -73,7 +73,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	dsn := u.String()
 
 	require.NoError(t, Migrate(ctx, dsn))
-	assert.Contains(t, buf.String(), "migrations: applied 3, version 3")
+	assert.Contains(t, buf.String(), "migrations: applied 4, version 4")
 	require.NoError(t, Migrate(ctx, dsn), "повторный запуск ничего не делает")
 
 	fresh, err := db.Open(ctx, dsn)
@@ -95,4 +95,8 @@ func assertSchemaWorks(t *testing.T, pool *sql.DB) {
 	_, err = pool.ExecContext(ctx, `INSERT INTO budgets (user_id, category, limit_amount) VALUES (1, 'bad', 0)`)
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "check"), "CHECK limit_amount > 0 из миграции на месте: %v", err)
+	for _, amount := range []string{"0", "-1"} {
+		_, err = pool.ExecContext(ctx, `INSERT INTO expenses (user_id, amount, category, date) VALUES (1, `+amount+`, 'food', '2026-10-01')`)
+		require.Error(t, err, "CHECK amount > 0 из миграции 00004: сумма %s", amount)
+	}
 }
