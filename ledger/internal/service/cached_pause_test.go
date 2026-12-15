@@ -110,6 +110,46 @@ func TestCachePauseIsSharedByCacheKinds(t *testing.T) {
 	assert.Equal(t, 1, f.m.read(CacheBudgets, ReadBypass))
 }
 
+// Пока пауза открыта, ревизия из базы не читается: кеш всё равно не используется, а PostgreSQL и так несёт все чтения.
+func TestCachePauseSkipsRevisionRead(t *testing.T) {
+	stk := seededStack(t)
+	fc := newFakeCache()
+	m := newFakeMetrics()
+	clock := newFakeClock()
+	revs := &countingRevisions{RevisionRepository: stk.revs}
+	svc := NewCached(stk.svc, fc, revs, WithMetrics(m), WithClock(clock.Now))
+	fc.getErrTo(errors.New("redis down"))
+
+	_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10)) // открывает паузу
+	require.NoError(t, err)
+	require.Equal(t, 1, revs.gets)
+
+	_, err = svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
+	require.NoError(t, err)
+	_, err = svc.ListBudgets(context.Background(), testUser)
+	require.NoError(t, err)
+	assert.Equal(t, 1, revs.gets, "в паузу ревизия не читается")
+	assert.Equal(t, 1, m.read(CacheReport, ReadBypass))
+	assert.Equal(t, 1, m.read(CacheBudgets, ReadBypass))
+	assert.Equal(t, 1, m.write(CacheBudgets, WriteBypass))
+
+	clock.Advance(cachePause)
+	_, err = svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
+	require.NoError(t, err)
+	assert.Equal(t, 2, revs.gets, "после паузы ревизия снова читается")
+}
+
+// countingRevisions считает чтения ревизии (тест вызывает декоратор последовательно).
+type countingRevisions struct {
+	domain.RevisionRepository
+	gets int
+}
+
+func (r *countingRevisions) Get(ctx context.Context, userID int64) (int64, error) {
+	r.gets++
+	return r.RevisionRepository.Get(ctx, userID)
+}
+
 // Отмена контекста самим клиентом не означает, что Redis болен: пауза не открывается.
 func TestCacheClientCancelDoesNotOpenPause(t *testing.T) {
 	f := newPauseFixture(t)

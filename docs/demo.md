@@ -208,7 +208,7 @@ curl -s 127.0.0.1:9090/metrics | grep 'ledger_cache_reads_total{cache="report"'
 Hit и miss построчно пишутся в лог на уровне Debug. Пересоздайте ledger с `LEDGER_LOG_LEVEL=debug` (контейнер создаётся заново: прежний лог и счётчики `/metrics` обнуляются), затем сделайте те же два запроса отчёта и только после этого смотрите лог:
 
 ```sh
-LEDGER_LOG_LEVEL=debug docker compose up -d ledger
+LEDGER_LOG_LEVEL=debug docker compose up -d --wait ledger   # ждёт, пока ledger станет healthy
 curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
 curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
 docker compose logs ledger | grep cache

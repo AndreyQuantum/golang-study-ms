@@ -182,6 +182,9 @@ func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget
 	if err := domain.ValidateUserID(userID); err != nil {
 		return nil, err
 	}
+	if s.bypassPaused(CacheBudgets) {
+		return s.Service.ListBudgets(ctx, userID)
+	}
 	rev, ok := s.revision(ctx, userID)
 	if !ok {
 		return s.Service.ListBudgets(ctx, userID)
@@ -209,6 +212,9 @@ func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to ti
 	}
 	if err := validateInterval(from, to); err != nil {
 		return domain.ReportSummary{}, err
+	}
+	if s.bypassPaused(CacheReport) {
+		return s.Service.GetReportSummary(ctx, userID, from, to)
 	}
 	// ревизия читается до расчёта отчёта: значение под ключом rN не старее N
 	rev, ok := s.revision(ctx, userID)
@@ -241,6 +247,18 @@ func (s *cached) revision(ctx context.Context, userID int64) (int64, bool) {
 		return 0, false
 	}
 	return rev, true
+}
+
+// bypassPaused: пока открыта пауза после ошибки Redis, кеш не используется вовсе, и ревизию из базы тоже не читаем,
+// чтобы не добавлять PostgreSQL лишний запрос как раз тогда, когда на него идут все чтения. Чтение и запись
+// считаются как bypass.
+func (s *cached) bypassPaused(kind string) bool {
+	if !s.paused() {
+		return false
+	}
+	s.metrics.Read(kind, ReadBypass)
+	s.metrics.Write(kind, WriteBypass)
+	return true
 }
 
 // paused сообщает, что после недавней ошибки Redis кеш не используется.

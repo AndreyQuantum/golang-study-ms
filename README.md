@@ -152,7 +152,7 @@ curl -i http://localhost:8080/api/transactions          # без токена
 ```sh
 curl -s 127.0.0.1:9090/metrics | grep ledger_cache   # счётчики кеша: hit, miss, error, ошибки инвалидации
 # hit/miss в логе - на уровне Debug: пересоздайте ledger с LEDGER_LOG_LEVEL=debug, сделайте два запроса отчёта (см. раздел Redis) и только потом смотрите лог:
-#   LEDGER_LOG_LEVEL=debug docker compose up -d ledger   # перезапуск стирает прежний лог контейнера и обнуляет счётчики
+#   LEDGER_LOG_LEVEL=debug docker compose up -d --wait ledger   # ждёт healthy; перезапуск стирает прежний лог контейнера и обнуляет счётчики
 #   docker compose logs ledger | grep cache              # cache miss / cache hit
 docker compose down                         # данные остаются в томе
 docker compose down -v                      # удалить и данные
@@ -516,9 +516,13 @@ curl -s 127.0.0.1:9090/metrics | grep ledger_cache_reads_total      # report/mis
 Счётчики накапливаются с запуска ledger, а быстрый старт уже запрашивал этот отчёт, поэтому абсолютные значения зависят от числа прежних запросов (например, miss 2 и hit 1). Смотрите на прирост: запомните значения до двух запросов и сравните после (так же считает `scripts/compose-smoke.sh`).
 Если с первого запроса прошло больше 30 секунд, он снова даст miss, а запись между запросами меняет ключ (ревизию).
 
-В логах hit и miss пишутся на уровне Debug, поэтому для них запустите ledger с `LEDGER_LOG_LEVEL=debug` (в `.env` или `LEDGER_LOG_LEVEL=debug docker compose up -d ledger`):
+В логах hit и miss пишутся на уровне Debug. Пересоздайте ledger с `LEDGER_LOG_LEVEL=debug` (или задайте его в `.env`), дождитесь healthy
+(`--wait`), повторите два запроса отчёта и только потом смотрите лог: пересозданный контейнер начинает лог заново.
 
 ```sh
+LEDGER_LOG_LEVEL=debug docker compose up -d --wait ledger
+curl -s "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
+curl -s "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
 docker compose logs ledger | grep -E 'connected to Redis|cache (hit|miss)'
 ```
 
