@@ -125,7 +125,7 @@ func TestNewBadRedisDB(t *testing.T) {
 
 	svc, closeFn, err := New(context.Background())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "redis config")
+	assert.Contains(t, err.Error(), "cache config")
 	assert.Nil(t, svc)
 	assert.Nil(t, closeFn)
 }
@@ -443,4 +443,73 @@ func TestOpenExposesMetrics(t *testing.T) {
 	assert.Contains(t, body, `ledger_cache_reads_total{cache="report",result="hit"} 1`)
 	assert.Contains(t, body, `ledger_cache_writes_total{cache="report",result="ok"} 1`)
 	assert.Contains(t, body, "ledger_cache_invalidation_errors_total 0")
+}
+
+// budgetsCacheKeys - ключи кеша бюджетов в miniredis.
+func budgetsCacheKeys(mr *miniredis.Miniredis) []string {
+	var keys []string
+	for _, k := range mr.Keys() {
+		if strings.HasPrefix(k, "budgets:") {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// TestOpenBudgetsCacheModes: LEDGER_CACHE_BUDGETS управляет кешем списка бюджетов. По умолчанию (и off) список идёт из базы
+// без Redis, при on кешируется под ключом budgets:<user>:r<ревизия>. Режим пишется в лог при старте.
+func TestOpenBudgetsCacheModes(t *testing.T) {
+	for _, tc := range []struct {
+		env     string
+		on      bool
+		logLine string
+	}{
+		{"", false, "budgets list cache: off"},
+		{"off", false, "budgets list cache: off"},
+		{"0", false, "budgets list cache: off"},
+		{"on", true, "budgets list cache: on"},
+		{"true", true, "budgets list cache: on"},
+		{"1", true, "budgets list cache: on"},
+	} {
+		t.Run("LEDGER_CACHE_BUDGETS="+tc.env, func(t *testing.T) {
+			_, mr := integrationEnv(t)
+			t.Setenv("LEDGER_CACHE_BUDGETS", tc.env)
+			buf := captureLog(t)
+			a, err := Open(context.Background())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = a.Close() })
+			assert.Contains(t, buf.String(), tc.logLine)
+
+			ctx := context.Background()
+			require.NoError(t, a.Service.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 10}))
+			for range 2 {
+				got, err := a.Service.ListBudgets(ctx, testUser)
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				assert.Equal(t, testUser, got[0].UserID)
+			}
+			if tc.on {
+				assert.Len(t, budgetsCacheKeys(mr), 1, "список бюджетов лежит в Redis")
+			} else {
+				assert.Empty(t, budgetsCacheKeys(mr), "без флага Redis список бюджетов не видит")
+			}
+
+			// новый лимит виден сразу в обоих режимах
+			require.NoError(t, a.Service.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 20}))
+			got, err := a.Service.ListBudgets(ctx, testUser)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, 20.0, got[0].Limit)
+		})
+	}
+}
+
+func TestOpenBadBudgetsCacheValue(t *testing.T) {
+	_, _ = integrationEnv(t)
+	t.Setenv("LEDGER_CACHE_BUDGETS", "maybe")
+
+	a, err := Open(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "LEDGER_CACHE_BUDGETS")
+	assert.Nil(t, a)
 }

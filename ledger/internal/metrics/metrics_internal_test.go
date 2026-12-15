@@ -18,13 +18,13 @@ func TestCountersViaTestutil(t *testing.T) {
 
 	assert.EqualValues(t, 1, testutil.ToFloat64(m.reads.WithLabelValues("report", "miss")))
 	assert.EqualValues(t, 2, testutil.ToFloat64(m.reads.WithLabelValues("report", "hit")))
-	assert.EqualValues(t, 0, testutil.ToFloat64(m.reads.WithLabelValues("report", "error")))
+	assert.EqualValues(t, 0, testutil.ToFloat64(m.reads.WithLabelValues("budgets", "hit")))
 	assert.EqualValues(t, 1, testutil.ToFloat64(m.writes.WithLabelValues("report", "ok")))
 	assert.EqualValues(t, 1, testutil.ToFloat64(m.invalidations))
 	assert.EqualValues(t, 1, testutil.ToFloat64(m.revisionErrors))
-	// 1 вид кеша * (4 результата чтения + 3 результата записи) - все серии созданы заранее
-	assert.Equal(t, 4, testutil.CollectAndCount(m.reads))
-	assert.Equal(t, 3, testutil.CollectAndCount(m.writes))
+	// 2 вида кеша * (4 результата чтения + 3 результата записи) - все серии созданы заранее
+	assert.Equal(t, 8, testutil.CollectAndCount(m.reads))
+	assert.Equal(t, 6, testutil.CollectAndCount(m.writes))
 }
 
 func TestRegistriesAreIndependent(t *testing.T) {

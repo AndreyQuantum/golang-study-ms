@@ -98,16 +98,16 @@ func TestCachePauseAfterWriteError(t *testing.T) {
 	assert.Equal(t, 1, f.m.read(CacheReport, ReadBypass))
 }
 
-func TestCachePauseCoversAllKeys(t *testing.T) {
-	// пауза общая для всех ключей (отчёты за разные периоды): это один Redis
+func TestCachePauseIsSharedByCacheKinds(t *testing.T) {
+	// пауза общая для отчётов и бюджетов: это один Redis
 	f := newPauseFixture(t)
 	f.fc.getErrTo(errors.New("redis down"))
 	f.report(t)
-	_, err := f.svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 20))
+	_, err := f.svc.ListBudgets(context.Background(), testUser)
 	require.NoError(t, err)
 	gets, _ := f.fc.ops()
 	assert.Equal(t, 1, gets)
-	assert.Equal(t, 1, f.m.read(CacheReport, ReadBypass))
+	assert.Equal(t, 1, f.m.read(CacheBudgets, ReadBypass))
 }
 
 // Пока пауза открыта, ревизия из базы не читается: кеш всё равно не используется, а PostgreSQL и так несёт все чтения.
@@ -117,7 +117,7 @@ func TestCachePauseSkipsRevisionRead(t *testing.T) {
 	m := newFakeMetrics()
 	clock := newFakeClock()
 	revs := &countingRevisions{RevisionRepository: stk.revs}
-	svc := NewCached(stk.svc, fc, revs, WithMetrics(m), WithClock(clock.Now))
+	svc := newCachedBudgets(stk.svc, fc, revs, WithMetrics(m), WithClock(clock.Now))
 	fc.getErrTo(errors.New("redis down"))
 
 	_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10)) // открывает паузу
@@ -126,9 +126,12 @@ func TestCachePauseSkipsRevisionRead(t *testing.T) {
 
 	_, err = svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
+	_, err = svc.ListBudgets(context.Background(), testUser)
+	require.NoError(t, err)
 	assert.Equal(t, 1, revs.gets, "в паузу ревизия не читается")
 	assert.Equal(t, 1, m.read(CacheReport, ReadBypass))
-	assert.Equal(t, 2, m.write(CacheReport, WriteBypass), "запись пропущена и после неудачного чтения, и в паузу")
+	assert.Equal(t, 1, m.read(CacheBudgets, ReadBypass))
+	assert.Equal(t, 1, m.write(CacheBudgets, WriteBypass))
 
 	clock.Advance(cachePause)
 	_, err = svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
@@ -151,7 +154,7 @@ func (r *countingRevisions) Get(ctx context.Context, userID int64) (int64, error
 func TestCacheClientCancelDoesNotOpenPause(t *testing.T) {
 	f := newPauseFixture(t)
 	cc := &hangingGetCache{}
-	svc := NewCached(f.stk.svc, cc, ctxFreeRevisions{f.stk.revs}, WithMetrics(f.m), WithClock(f.clock.Now))
+	svc := newCachedBudgets(f.stk.svc, cc, ctxFreeRevisions{f.stk.revs}, WithMetrics(f.m), WithClock(f.clock.Now))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -183,13 +186,18 @@ func TestCacheDecodeErrorDoesNotOpenPause(t *testing.T) {
 
 func TestCacheMetricsCounters(t *testing.T) {
 	f := newPauseFixture(t)
+	ctx := context.Background()
 
 	f.report(t) // miss + ok
 	f.report(t) // hit
+	_, err := f.svc.ListBudgets(ctx, testUser)
+	require.NoError(t, err) // miss + ok
 
 	assert.Equal(t, 1, f.m.read(CacheReport, ReadMiss))
 	assert.Equal(t, 1, f.m.read(CacheReport, ReadHit))
 	assert.Equal(t, 1, f.m.write(CacheReport, WriteOK))
+	assert.Equal(t, 1, f.m.read(CacheBudgets, ReadMiss))
+	assert.Equal(t, 1, f.m.write(CacheBudgets, WriteOK))
 	assert.Zero(t, f.m.invalidations+f.m.revErrors)
 }
 

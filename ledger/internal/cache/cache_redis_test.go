@@ -118,11 +118,11 @@ func TestRealRedisKeysAreIndependent(t *testing.T) {
 	c, _ := realRedis(t)
 	ctx := context.Background()
 	for rev := 1; rev <= 3; rev++ {
-		require.NoError(t, c.SetJSON(ctx, fmt.Sprintf("report:summary:1:r%d", rev), payload{Value: float64(rev)}, time.Minute))
+		require.NoError(t, c.SetJSON(ctx, fmt.Sprintf("budgets:1:r%d", rev), payload{Value: float64(rev)}, time.Minute))
 	}
 	for rev := 1; rev <= 3; rev++ {
 		var got payload
-		ok, err := c.GetJSON(ctx, fmt.Sprintf("report:summary:1:r%d", rev), &got)
+		ok, err := c.GetJSON(ctx, fmt.Sprintf("budgets:1:r%d", rev), &got)
 		require.NoError(t, err)
 		assert.True(t, ok)
 		assert.EqualValues(t, rev, got.Value)

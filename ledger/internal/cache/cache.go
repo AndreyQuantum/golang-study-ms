@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -16,6 +17,21 @@ type Config struct {
 	Addr     string
 	Password string
 	DB       int
+	// BudgetsCache - кеш списка бюджетов включён (LEDGER_CACHE_BUDGETS). По умолчанию выключен.
+	BudgetsCache bool
+}
+
+// ParseOnOff разбирает переключатель: on|off, true|false, 1|0 (регистр не важен). Пустая строка - def.
+func ParseOnOff(v string, def bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "":
+		return def, nil
+	case "on", "true", "1":
+		return true, nil
+	case "off", "false", "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("must be on|off, true|false or 1|0, got %q", v)
 }
 
 func ConfigFromEnv() (Config, error) {
@@ -30,6 +46,11 @@ func ConfigFromEnv() (Config, error) {
 		}
 		cfg.DB = n
 	}
+	on, err := ParseOnOff(os.Getenv("LEDGER_CACHE_BUDGETS"), false)
+	if err != nil {
+		return Config{}, fmt.Errorf("LEDGER_CACHE_BUDGETS: %w", err)
+	}
+	cfg.BudgetsCache = on
 	return cfg, nil
 }
 
