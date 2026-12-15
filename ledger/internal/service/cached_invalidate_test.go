@@ -14,9 +14,8 @@ import (
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/cache"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/memory"
 )
-
-const reportPrefix = "report:summary:1:"
 
 // stubService возвращает заданные сводку и ошибку из импорта, остальное берёт у Service.
 type stubService struct {
@@ -33,102 +32,6 @@ func (s stubService) ImportTransactionsCSV(context.Context, int64, []byte, int) 
 	return s.summary, s.err
 }
 
-func TestCachedInvalidatesReports(t *testing.T) {
-	okTx := domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)}
-	tests := []struct {
-		name           string
-		budget         *domain.Budget // бюджет до операции
-		op             func(ctx context.Context, s Service) error
-		wantInvalidate bool
-	}{
-		{"add transaction", nil, func(ctx context.Context, s Service) error {
-			_, err := s.AddTransaction(ctx, testUser, okTx)
-			return err
-		}, true},
-		{"add invalid transaction", nil, func(ctx context.Context, s Service) error {
-			_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: -1, Category: "food", Date: day(10, 1)})
-			return ignoreErr(err)
-		}, false},
-		{"add over budget", &domain.Budget{Category: "food", Limit: 1}, func(ctx context.Context, s Service) error {
-			_, err := s.AddTransaction(ctx, testUser, okTx)
-			if !errors.Is(err, domain.ErrBudgetExceeded) {
-				return fmt.Errorf("want budget exceeded, got %v", err)
-			}
-			return nil
-		}, false},
-		{"import with accepted", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{okTx, {Amount: -1}}, 2)
-			return err
-		}, true},
-		{"import all rejected", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: -1}}, 2)
-			return err
-		}, false},
-		{"import empty", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, testUser, nil, 2)
-			return err
-		}, false},
-		{"import bad workers", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{okTx}, 0)
-			return ignoreErr(err)
-		}, false},
-		{"csv import with accepted", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2026-10-01,food,1\nbad,food,1\n"), 2)
-			return err
-		}, true},
-		{"csv import all rejected", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\nbad,food,1\n"), 2)
-			return err
-		}, false},
-		{"csv import bad file", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte(""), 2)
-			return ignoreErr(err)
-		}, false},
-		{"set budget", nil, func(ctx context.Context, s Service) error {
-			return s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 10})
-		}, true},
-		{"set invalid budget", nil, func(ctx context.Context, s Service) error {
-			return ignoreErr(s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 0}))
-		}, false},
-		{"list transactions", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ListTransactions(ctx, testUser)
-			return err
-		}, false},
-		{"export csv", nil, func(ctx context.Context, s Service) error {
-			_, err := s.ExportTransactionsCSV(ctx, testUser)
-			return err
-		}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			captureLog(t)
-			ctx := context.Background()
-			inner := newService()
-			if tt.budget != nil {
-				require.NoError(t, inner.SetBudget(ctx, testUser, *tt.budget))
-			}
-			fc := newFakeCache()
-			s := NewCached(inner, fc)
-			// отчёт за интервал уже в кеше, рядом - чужой ключ
-			_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
-			require.NoError(t, err)
-			require.NoError(t, fc.SetJSON(ctx, "other:key", 1, time.Minute))
-			require.True(t, fc.has("report:summary:1:2026-10-01:2026-10-31"))
-
-			require.NoError(t, tt.op(ctx, s))
-
-			if tt.wantInvalidate {
-				assert.Equal(t, []string{reportPrefix}, fc.prefixCalls())
-				assert.False(t, fc.has("report:summary:1:2026-10-01:2026-10-31"), "отчёт удалён из кеша")
-			} else {
-				assert.Empty(t, fc.prefixCalls())
-				assert.True(t, fc.has("report:summary:1:2026-10-01:2026-10-31"), "отчёт остался в кеше")
-			}
-			assert.True(t, fc.has("other:key"), "чужие ключи не трогаются")
-		})
-	}
-}
-
 func ignoreErr(err error) error {
 	if err == nil {
 		return errors.New("ожидалась ошибка")
@@ -136,10 +39,129 @@ func ignoreErr(err error) error {
 	return nil
 }
 
+// TestCachedWriteMovesRevision: успешная запись поднимает ревизию (следующее чтение идёт по новому ключу),
+// отклонённая - нет, и ни та ни другая не обращаются к Redis.
+func TestCachedWriteMovesRevision(t *testing.T) {
+	okTx := domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)}
+	tests := []struct {
+		name    string
+		budget  *domain.Budget // бюджет до операции
+		op      func(ctx context.Context, s Service) error
+		bumped  bool // операция поднимает ревизию
+	}{
+		{name: "add transaction", op: func(ctx context.Context, s Service) error {
+			_, err := s.AddTransaction(ctx, testUser, okTx)
+			return err
+		}, bumped: true},
+		{name: "add invalid transaction", op: func(ctx context.Context, s Service) error {
+			_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: -1, Category: "food", Date: day(10, 1)})
+			return ignoreErr(err)
+		}},
+		{name: "add over budget", budget: &domain.Budget{Category: "food", Limit: 1}, op: func(ctx context.Context, s Service) error {
+			_, err := s.AddTransaction(ctx, testUser, okTx)
+			if !errors.Is(err, domain.ErrBudgetExceeded) {
+				return fmt.Errorf("want budget exceeded, got %v", err)
+			}
+			return nil
+		}},
+		{name: "import with accepted", op: func(ctx context.Context, s Service) error {
+			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{okTx, {Amount: -1}}, 2)
+			return err
+		}, bumped: true},
+		{name: "import all rejected", op: func(ctx context.Context, s Service) error {
+			_, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: -1}}, 2)
+			return err
+		}},
+		{name: "import empty", op: func(ctx context.Context, s Service) error {
+			_, err := s.ImportTransactions(ctx, testUser, nil, 2)
+			return err
+		}},
+		{name: "csv import with accepted", op: func(ctx context.Context, s Service) error {
+			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2026-10-01,food,1\nbad,food,1\n"), 2)
+			return err
+		}, bumped: true},
+		{name: "csv import all rejected", op: func(ctx context.Context, s Service) error {
+			_, err := s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\nbad,food,1\n"), 2)
+			return err
+		}},
+		{name: "set budget", op: func(ctx context.Context, s Service) error {
+			return s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 10})
+		}, bumped: true},
+		{name: "set invalid budget", op: func(ctx context.Context, s Service) error {
+			return ignoreErr(s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 0}))
+		}},
+		{name: "list transactions", op: func(ctx context.Context, s Service) error {
+			_, err := s.ListTransactions(ctx, testUser)
+			return err
+		}},
+		{name: "export csv", op: func(ctx context.Context, s Service) error {
+			_, err := s.ExportTransactionsCSV(ctx, testUser)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captureLog(t)
+			ctx := context.Background()
+			stk := newStack()
+			if tt.budget != nil {
+				require.NoError(t, stk.svc.SetBudget(ctx, testUser, *tt.budget))
+			}
+			fc := newFakeCache()
+			inner := &countingService{Service: stk.svc}
+			s := stk.cached(inner, fc)
+			// отчёт за интервал уже в кеше
+			_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+			require.NoError(t, err)
+			before := stk.rev(t, testUser)
+			oldKey := reportKey(testUser, before, day(10, 1), day(10, 31))
+			require.True(t, fc.has(oldKey))
+			_, setsBefore := fc.ops()
+
+			require.NoError(t, tt.op(ctx, s))
+
+			_, setsAfter := fc.ops()
+			assert.Equal(t, setsBefore, setsAfter, "запись Redis не трогает")
+			assert.True(t, fc.has(oldKey), "ключи не удаляются: их закрывает новая ревизия")
+			calls := inner.reportCalls
+			_, err = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+			require.NoError(t, err)
+			if tt.bumped {
+				assert.Greater(t, stk.rev(t, testUser), before)
+				assert.Equal(t, calls+1, inner.reportCalls, "после записи отчёт пересчитан")
+			} else {
+				assert.Equal(t, before, stk.rev(t, testUser))
+				assert.Equal(t, calls, inner.reportCalls, "отчёт остался в кеше")
+			}
+		})
+	}
+}
+
+func TestCachedWriteDoesNotTouchRedis(t *testing.T) {
+	captureLog(t)
+	fc := newFakeCache()
+	stk := newStack()
+	s := stk.cached(stk.svc, fc)
+	ctx := context.Background()
+
+	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+	_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)})
+	require.NoError(t, err)
+	_, err = s.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: 1, Category: "food", Date: day(10, 1)}}, 1)
+	require.NoError(t, err)
+	_, err = s.ImportTransactionsCSV(ctx, testUser, []byte("date,category,amount\n2026-10-01,food,1\n"), 1)
+	require.NoError(t, err)
+
+	gets, sets := fc.ops()
+	assert.Zero(t, gets+sets, "запись не ходит в Redis: ни чтения, ни записи, ни удаления")
+	assert.EqualValues(t, 4, stk.rev(t, testUser))
+}
+
 func TestCachedReportRecalculatedAfterWrite(t *testing.T) {
 	buf := captureLog(t)
 	fc := newFakeCache()
-	s := NewCached(newService(), fc)
+	stk := newStack()
+	s := stk.cached(stk.svc, fc)
 	ctx := context.Background()
 
 	_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
@@ -159,97 +181,180 @@ func TestCachedReportRecalculatedAfterWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, third.Categories[0].PercentOfBudget)
 	assert.Equal(t, 50.0, *third.Categories[0].PercentOfBudget)
-	assert.Equal(t, 3, strings.Count(buf.String(), "cache miss report:summary:1:2026-10-01:2026-10-31"))
+	assert.Equal(t, 3, strings.Count(buf.String(), `msg="cache miss"`))
 }
 
-func TestCachedSetBudgetInvalidatesBothCaches(t *testing.T) {
+// lateSetService считает отчёт у inner и только после этого вызывает hook: так читатель, уже прочитавший ревизию,
+// успевает записать результат в кеш после чужой записи.
+type lateSetService struct {
+	Service
+	hook func()
+}
+
+func (l lateSetService) GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error) {
+	r, err := l.Service.GetReportSummary(ctx, userID, from, to)
+	if l.hook != nil {
+		l.hook()
+	}
+	return r, err
+}
+
+// TestCachedLateSetDoesNotServeStale - гонка из ревью: читатель прочитал ревизию N, посчитал отчёт, запись подняла
+// ревизию до N+1, читатель записал старый отчёт в кеш. Старый отчёт лежит под ключом rN, а следующий читатель
+// смотрит ключ r(N+1) и получает свежие данные.
+func TestCachedLateSetDoesNotServeStale(t *testing.T) {
 	captureLog(t)
 	fc := newFakeCache()
-	s := NewCached(newService(), fc)
-	require.NoError(t, s.SetBudget(context.Background(), testUser, domain.Budget{Category: "food", Limit: 10}))
-	assert.Contains(t, fc.deleted, budgetsKey(testUser))
-	assert.Equal(t, []string{reportPrefix}, fc.prefixCalls())
+	stk := newStack()
+	ctx := context.Background()
+	_, err := stk.svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
+	require.NoError(t, err)
+
+	late := lateSetService{Service: stk.svc}
+	late.hook = func() {
+		// запись приходит после расчёта отчёта, но до SET читателя
+		_, err := stk.svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 2)})
+		require.NoError(t, err)
+	}
+	s := stk.cached(late, fc)
+
+	stale, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.Equal(t, 10.0, stale.Total, "читатель вернул то, что видел до записи")
+	assert.True(t, fc.has(reportKey(testUser, 1, day(10, 1), day(10, 31))), "старый отчёт записан под старой ревизией")
+
+	late.hook = nil
+	s = stk.cached(late, fc)
+	fresh, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.Equal(t, 15.0, fresh.Total, "следующий читатель не видит запоздавший SET")
 }
 
-func TestCachedImportInterruptedStillInvalidates(t *testing.T) {
+// TestCachedTwoReplicas: две реплики (два декоратора на общем Redis и общем хранилище). Запись через одну сразу видна
+// при чтении через другую, без обмена сообщениями между ними.
+func TestCachedTwoReplicas(t *testing.T) {
+	captureLog(t)
+	mr := miniredis.RunT(t)
+	c := cache.New(cache.Config{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+	stk := newStack()
+	a := stk.cached(stk.svc, c)
+	b := stk.cached(stk.svc, c)
+	ctx := context.Background()
+
+	_, err := a.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
+	require.NoError(t, err)
+	r, err := a.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	require.Equal(t, 10.0, r.Total)
+	r, err = b.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	require.Equal(t, 10.0, r.Total, "B читает из общего кеша")
+
+	_, err = b.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 2)})
+	require.NoError(t, err)
+	r, err = a.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.Equal(t, 15.0, r.Total, "запись через B сразу видна на A")
+
+	require.NoError(t, b.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+	budgets, err := a.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+	assert.Len(t, budgets, 1)
+}
+
+func TestCachedRevisionReadErrorServesFromInner(t *testing.T) {
+	buf := captureLog(t)
+	fc := newFakeCache()
+	m := newFakeMetrics()
+	stk := seededStack(t)
+	inner := &countingService{Service: stk.svc}
+	s := NewCached(inner, fc, failingGetRevisions{RevisionRepository: stk.revs, err: errors.New("pg down")}, WithMetrics(m))
+	ctx := context.Background()
+
+	report, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
+	require.NoError(t, err)
+	assert.Equal(t, 180.30, report.Total)
+	_, err = s.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, inner.reportCalls)
+	assert.Equal(t, 1, inner.budgetCalls)
+	gets, sets := fc.ops()
+	assert.Zero(t, gets+sets, "без ревизии кеш не трогается")
+	assert.Equal(t, 2, m.revErrors)
+	assert.Contains(t, buf.String(), "pg down")
+	assert.Contains(t, buf.String(), "level=WARN")
+}
+
+func TestCachedRevisionReadCanceledIsNotCountedAsError(t *testing.T) {
+	captureLog(t)
+	m := newFakeMetrics()
+	stk := seededStack(t)
+	s := NewCached(stk.svc, newFakeCache(), failingGetRevisions{RevisionRepository: stk.revs, err: context.Canceled}, WithMetrics(m))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
+	assert.Zero(t, m.revErrors, "отмена клиентом - не сбой хранилища")
+}
+
+// TestCachedBumpFailureIsCountedAndReturned: если запись не смогла поднять ревизию, клиент получает ошибку,
+// а счётчик ошибок инвалидации растёт. (Откат данных в PostgreSQL проверяют тесты репозитория; память откатов не знает.)
+func TestCachedBumpFailureIsCountedAndReturned(t *testing.T) {
+	captureLog(t)
+	boom := errors.New("boom")
+	st := memory.New()
+	repos := st.Repos()
+	repos.Revisions = failingRevisions{RevisionRepository: repos.Revisions, err: boom}
+	svc := New(repos, failingTx{st: st, err: boom})
+	m := newFakeMetrics()
+	fc := newFakeCache()
+	s := NewCached(svc, fc, st.Repos().Revisions, WithMetrics(m))
+	ctx := context.Background()
+
+	err := s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100})
+	require.ErrorIs(t, err, ErrRevisionBump)
+	assert.Equal(t, 1, m.invalidations)
+
+	_, err = s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)})
+	require.ErrorIs(t, err, ErrRevisionBump)
+	assert.Equal(t, 2, m.invalidations)
+
+	summary, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{
+		{Amount: 1, Category: "food", Date: day(10, 1)}, {Amount: 2, Category: "food", Date: day(10, 2)},
+	}, 1)
+	require.NoError(t, err)
+	assert.Equal(t, 2, summary.Rejected, "строки с ошибкой Bump отклонены")
+	assert.Equal(t, 4, m.invalidations, "каждая отклонённая строка импорта считается")
+
+	// отклонённая валидацией запись - не ошибка инвалидации
+	require.Error(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "", Limit: 1}))
+	assert.Equal(t, 4, m.invalidations)
+}
+
+func TestCachedInterruptedImportKeepsSummary(t *testing.T) {
 	for _, csv := range []bool{false, true} {
 		t.Run(fmt.Sprintf("csv=%v", csv), func(t *testing.T) {
 			captureLog(t)
 			fc := newFakeCache()
-			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "marker"))
-			cancel()
 			cause := fmt.Errorf("import interrupted: %w", context.Canceled)
-			inner := stubService{Service: newService(), summary: domain.ImportSummary{Accepted: 2, Errors: []domain.ImportError{}}, err: cause}
-			s := NewCached(inner, fc)
+			stk := newStack()
+			inner := stubService{Service: stk.svc, summary: domain.ImportSummary{Accepted: 2, Errors: []domain.ImportError{}}, err: cause}
+			s := stk.cached(inner, fc)
 
 			var summary domain.ImportSummary
 			var err error
 			if csv {
-				summary, err = s.ImportTransactionsCSV(ctx, testUser, []byte("x"), 1)
+				summary, err = s.ImportTransactionsCSV(context.Background(), testUser, []byte("x"), 1)
 			} else {
-				summary, err = s.ImportTransactions(ctx, testUser, nil, 1)
+				summary, err = s.ImportTransactions(context.Background(), testUser, nil, 1)
 			}
 			require.ErrorIs(t, err, context.Canceled)
 			assert.Equal(t, 2, summary.Accepted, "частичная сводка проходит как есть")
-			assert.Equal(t, []string{reportPrefix}, fc.prefixCalls())
-			assert.Equal(t, []error{nil}, fc.prefixCtx, "сброс кеша идёт с неотменённым контекстом")
+			gets, sets := fc.ops()
+			assert.Zero(t, gets+sets)
 		})
 	}
-}
-
-func TestCachedInterruptedImportWithoutAcceptedKeepsCache(t *testing.T) {
-	captureLog(t)
-	fc := newFakeCache()
-	inner := stubService{Service: newService(), summary: domain.ImportSummary{Rejected: 1, Errors: []domain.ImportError{{Index: 0, Err: errBoom}}}, err: context.DeadlineExceeded}
-	s := NewCached(inner, fc)
-	_, err := s.ImportTransactions(context.Background(), testUser, nil, 1)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Empty(t, fc.prefixCalls())
-}
-
-func TestCachedInvalidationErrorIsOnlyLogged(t *testing.T) {
-	buf := captureLog(t)
-	fc := newFakeCache()
-	fc.prefixErr = errors.New("redis down")
-	s := NewCached(newService(), fc)
-	ctx := context.Background()
-
-	_, err := s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)})
-	require.NoError(t, err)
-	summary, err := s.ImportTransactions(ctx, testUser, []domain.Transaction{{Amount: 1, Category: "food", Date: day(10, 1)}}, 1)
-	require.NoError(t, err)
-	assert.Equal(t, 1, summary.Accepted)
-	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
-	assert.Equal(t, 3, strings.Count(buf.String(), "cache invalidate report:summary:1:*: redis down"))
-}
-
-// hangingCache блокирует сброс до отмены ctx (имитация зависшего Redis).
-type hangingCache struct{ Cache }
-
-func (hangingCache) Delete(ctx context.Context, _ ...string) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func (hangingCache) DeleteByPrefix(ctx context.Context, _ string) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-// TestCachedInvalidationDoesNotBlockWrite: зависший сброс кеша не превращает успешную запись в ошибку
-// и не задерживает ответ дольше invalidateTimeout.
-func TestCachedInvalidationDoesNotBlockWrite(t *testing.T) {
-	svc := NewCached(newSpy().service(), hangingCache{})
-	ctx := context.Background()
-
-	start := time.Now()
-	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)})
-	require.NoError(t, err)
-	assert.Less(t, time.Since(start), invalidateTimeout+500*time.Millisecond)
-
-	start = time.Now()
-	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
-	assert.Less(t, time.Since(start), invalidateTimeout+500*time.Millisecond)
 }
 
 // hangingGetCache зависает на чтении и записи до отмены ctx и считает обращения.
@@ -270,34 +375,41 @@ func (c *hangingGetCache) SetJSON(ctx context.Context, _ string, _ any, _ time.D
 	return ctx.Err()
 }
 
-// TestCachedReportFastWhenCacheHangs: зависший Redis задерживает отчёт не дольше cacheOpTimeout, запись в него не пробуется.
+// TestCachedReportFastWhenCacheHangs: зависший Redis задерживает отчёт не дольше cacheOpTimeout, запись в него не пробуется,
+// а после первой ошибки открыта пауза: следующие запросы вообще не ждут Redis.
 func TestCachedReportFastWhenCacheHangs(t *testing.T) {
 	captureLog(t)
 	hc := &hangingGetCache{}
-	svc := NewCached(newSpy().service(), hc)
+	m := newFakeMetrics()
+	sp := newSpy()
+	s := NewCached(sp.service(), hc, sp.store.Repos().Revisions, WithMetrics(m))
 	ctx := context.Background()
 
 	start := time.Now()
-	_, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
+	_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Less(t, time.Since(start), cacheOpTimeout+500*time.Millisecond)
 	assert.Equal(t, 1, hc.gets)
 	assert.Zero(t, hc.sets, "после неудачного чтения запись в кеш не пробуется")
 
 	start = time.Now()
-	_, err = svc.ListBudgets(ctx, testUser)
+	_, err = s.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
-	assert.Less(t, time.Since(start), cacheOpTimeout+500*time.Millisecond)
+	assert.Less(t, time.Since(start), cacheOpTimeout/2, "пауза: Redis не ждём")
+	assert.Equal(t, 1, hc.gets)
 	assert.Zero(t, hc.sets)
+	assert.Equal(t, 1, m.read(CacheBudgets, ReadBypass))
 }
 
 // Настоящий кеш на закрытом miniredis (без БД): запись и отчёт проходят успешно и быстро, а не ждут Redis.
 func TestCachedWithDeadRedisIsFast(t *testing.T) {
+	captureLog(t)
 	mr := miniredis.RunT(t)
 	c := cache.New(cache.Config{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
 	mr.Close()
-	svc := NewCached(newSpy().service(), c)
+	sp := newSpy()
+	svc := NewCached(sp.service(), c, sp.store.Repos().Revisions)
 	ctx := context.Background()
 
 	start := time.Now()
@@ -308,15 +420,18 @@ func TestCachedWithDeadRedisIsFast(t *testing.T) {
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
 
-// Испорченное значение в кеше - промах: результат берётся из базы и перезаписывает ключ.
+// Испорченное значение в кеше - промах: результат берётся из базы и перезаписывает ключ, пауза не открывается.
 func TestCachedCorruptValueIsOverwritten(t *testing.T) {
+	captureLog(t)
 	mr := miniredis.RunT(t)
 	c := cache.New(cache.Config{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
-	svc := NewCached(newSpy().service(), c)
+	m := newFakeMetrics()
+	sp := newSpy()
+	svc := NewCached(sp.service(), c, sp.store.Repos().Revisions, WithMetrics(m))
 	ctx := context.Background()
 	from, to := day(10, 1), day(10, 31)
-	key := reportKey(testUser, from, to)
+	key := reportKey(testUser, 0, from, to)
 
 	require.NoError(t, mr.Set(key, "{not json"))
 	_, err := svc.GetReportSummary(ctx, testUser, from, to)
@@ -326,4 +441,6 @@ func TestCachedCorruptValueIsOverwritten(t *testing.T) {
 	ok, err := c.GetJSON(ctx, key, &got)
 	require.NoError(t, err, "ключ должен быть перезаписан корректным JSON")
 	assert.True(t, ok)
+	assert.Equal(t, 1, m.read(CacheReport, ReadError), "ошибка разбора считается ошибкой чтения")
+	assert.Equal(t, 1, m.write(CacheReport, WriteOK), "кеш жив: ключ перезаписан")
 }

@@ -82,8 +82,10 @@ func TestDependencyDirection(t *testing.T) {
 		"github.com/jackc/pgx",
 		"github.com/redis/go-redis",
 		"github.com/pressly/goose",
+		"github.com/prometheus/client_golang",
 		module + "/internal/db",
 		module + "/internal/cache",
+		module + "/internal/metrics",
 		module + "/migrations",
 	}
 	repos := []string{module + "/internal/repository/memory", module + "/internal/repository/pg"}
@@ -167,10 +169,10 @@ func TestDependencyDirection(t *testing.T) {
 	t.Run("only app wires infrastructure", func(t *testing.T) {
 		wired := []string{
 			module + "/internal/repository/pg", module + "/internal/db", module + "/internal/cache",
-			module + "/migrations", "github.com/pressly/goose",
+			module + "/internal/metrics", module + "/migrations", "github.com/pressly/goose", "github.com/prometheus/client_golang",
 		}
 		for pkg, imports := range pkgs {
-			if pkg == "/internal/app" || pkg == "/internal/testdb" {
+			if pkg == "/internal/app" || pkg == "/internal/testdb" || pkg == "/internal/metrics" {
 				continue // testdb импортирует internal/db и используется только из _test.go
 			}
 			for _, w := range wired {
@@ -243,6 +245,8 @@ func TestPublicContractTransitiveDeps(t *testing.T) {
 		"github.com/jackc/pgx",
 		"github.com/redis/",
 		"github.com/pressly/goose",
+		"github.com/prometheus/",
+		module + "/internal/metrics",
 		module + "/internal/app",
 		module + "/internal/repository/pg",
 		module + "/internal/db",

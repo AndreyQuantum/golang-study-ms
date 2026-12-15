@@ -13,7 +13,8 @@ import (
 
 func TestUserIDMustBePositive(t *testing.T) {
 	ctx := context.Background()
-	svc := newService()
+	stk := newStack()
+	svc := stk.svc
 	tx := domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)}
 	csvData := []byte("date,category,amount\n2026-10-01,food,1\n")
 
@@ -28,10 +29,10 @@ func TestUserIDMustBePositive(t *testing.T) {
 			"ExportCSV":   func() error { _, err := svc.ExportTransactionsCSV(ctx, userID); return err },
 			"ImportCSV":   func() error { _, err := svc.ImportTransactionsCSV(ctx, userID, csvData, 1); return err },
 			"CachedReport": func() error {
-				_, err := NewCached(svc, newFakeCache()).GetReportSummary(ctx, userID, day(10, 1), day(10, 31))
+				_, err := stk.cached(svc, newFakeCache()).GetReportSummary(ctx, userID, day(10, 1), day(10, 31))
 				return err
 			},
-			"CachedBudget": func() error { _, err := NewCached(svc, newFakeCache()).ListBudgets(ctx, userID); return err },
+			"CachedBudget": func() error { _, err := stk.cached(svc, newFakeCache()).ListBudgets(ctx, userID); return err },
 		}
 		for name, op := range ops {
 			var ve *domain.ValidationError
@@ -114,8 +115,9 @@ func TestCachedIsolatesUsers(t *testing.T) {
 	captureLog(t)
 	ctx := context.Background()
 	fc := newFakeCache()
-	inner := &countingService{Service: newService()}
-	svc := NewCached(inner, fc)
+	stk := newStack()
+	inner := &countingService{Service: stk.svc}
+	svc := stk.cached(inner, fc)
 
 	require.NoError(t, svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
 	_, err := svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
@@ -123,34 +125,33 @@ func TestCachedIsolatesUsers(t *testing.T) {
 	_, err = svc.AddTransaction(ctx, otherUser, domain.Transaction{Amount: 7, Category: "food", Date: day(10, 1)})
 	require.NoError(t, err)
 
-	// отчёты и бюджеты кешируются раздельно: ключ содержит пользователя
+	// отчёты и бюджеты кешируются раздельно: ключ содержит пользователя и его ревизию
 	a, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	b, err := svc.GetReportSummary(ctx, otherUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	assert.InDelta(t, 10.0, a.Total, 1e-9)
 	assert.InDelta(t, 7.0, b.Total, 1e-9)
-	assert.True(t, fc.has("report:summary:1:2026-10-01:2026-10-31"))
-	assert.True(t, fc.has("report:summary:2:2026-10-01:2026-10-31"))
+	keyA := reportKey(testUser, stk.rev(t, testUser), day(10, 1), day(10, 31))
+	keyB := reportKey(otherUser, stk.rev(t, otherUser), day(10, 1), day(10, 31))
+	assert.True(t, fc.has(keyA))
+	assert.True(t, fc.has(keyB))
 
 	budgetsB, err := svc.ListBudgets(ctx, otherUser)
 	require.NoError(t, err)
 	assert.Empty(t, budgetsB, "бюджет A не попадает в кеш B")
-	assert.True(t, fc.has("budgets:2"))
+	assert.True(t, fc.has(budgetsKey(otherUser, stk.rev(t, otherUser))))
 
-	// запись пользователя A сбрасывает только его отчёты
+	// запись пользователя A поднимает только его ревизию: отчёт B остаётся в кеше
+	revB := stk.rev(t, otherUser)
 	_, err = svc.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 2)})
 	require.NoError(t, err)
-	assert.False(t, fc.has("report:summary:1:2026-10-01:2026-10-31"))
-	assert.True(t, fc.has("report:summary:2:2026-10-01:2026-10-31"), "отчёт B остался в кеше")
-	calls := fc.prefixCalls()
-	assert.Equal(t, "report:summary:1:", calls[len(calls)-1])
+	assert.Equal(t, revB, stk.rev(t, otherUser))
+	callsBefore := inner.reportCalls
+	_, err = svc.GetReportSummary(ctx, otherUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.Equal(t, callsBefore, inner.reportCalls, "отчёт B остался в кеше")
+	a, err = svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.InDelta(t, 11.0, a.Total, 1e-9, "отчёт A пересчитан")
 }
-
-func TestCachedUserPrefixesDoNotOverlap(t *testing.T) {
-	// report:summary:1: не является префиксом ключей пользователя 12
-	assert.False(t, hasPrefix(reportKey(12, day(10, 1), day(10, 2)), userReportPrefix(1)))
-	assert.True(t, hasPrefix(reportKey(1, day(10, 1), day(10, 2)), userReportPrefix(1)))
-}
-
-func hasPrefix(s, prefix string) bool { return len(s) >= len(prefix) && s[:len(prefix)] == prefix }

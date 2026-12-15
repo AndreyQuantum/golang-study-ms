@@ -7,6 +7,7 @@ package ledgerapp
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/app"
@@ -17,6 +18,24 @@ import (
 // и функцию закрытия соединений. Миграции не запускаются.
 func New(ctx context.Context) (ledger.Service, func() error, error) {
 	return app.New(ctx)
+}
+
+// App - собранный сервис с обработчиком метрик кеша. MetricsHandler отдаёт формат Prometheus (GET /metrics),
+// HTTP-сервер для него поднимает вызывающий код (cmd/ledger).
+type App struct {
+	Service        ledger.Service
+	MetricsHandler http.Handler
+	// Close закрывает соединения; повторный вызов безопасен.
+	Close func() error
+}
+
+// Open делает то же, что New, и дополнительно отдаёт обработчик метрик.
+func Open(ctx context.Context) (*App, error) {
+	a, err := app.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &App{Service: a.Service, MetricsHandler: a.MetricsHandler, Close: a.Close}, nil
 }
 
 // Migrate применяет встроенные в бинарь миграции (каталог migrations, goose, таблица goose_db_version) к базе

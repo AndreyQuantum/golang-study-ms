@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/domain"
@@ -15,90 +16,137 @@ import (
 const (
 	cacheTTL           = 30 * time.Second
 	budgetsCachePrefix = "budgets:"
-	// reportKeyPrefix - общий префикс ключей отчёта; по нему кеш отчётов сбрасывается после записей.
-	reportKeyPrefix = "report:summary:"
-	// invalidateTimeout ограничивает сброс кеша, который идёт и после отмены ctx запроса. Запись уже в базе, поэтому
-	// зависший Redis не должен задерживать ответ дольше этого времени.
-	invalidateTimeout = 500 * time.Millisecond
+	reportKeyPrefix    = "report:summary:"
 	// cacheOpTimeout ограничивает чтение и запись кеша в запросе: недоступный Redis не должен съедать таймаут запроса.
 	cacheOpTimeout = 300 * time.Millisecond
+	// cachePause - сколько кеш не используется после ошибки Redis: пока Redis недоступен, запросы идут сразу в базу,
+	// а не ждут cacheOpTimeout каждый.
+	cachePause = 2 * time.Second
 )
+
+// Виды кеша (метка cache в метриках) и результаты операций (метка result).
+const (
+	CacheReport  = "report"
+	CacheBudgets = "budgets"
+
+	ReadHit    = "hit"
+	ReadMiss   = "miss"
+	ReadError  = "error"
+	ReadBypass = "bypass" // чтение пропущено: открыта пауза после ошибки
+
+	WriteOK     = "ok"
+	WriteError  = "error"
+	WriteBypass = "bypass" // запись не пробовали: после неудачного чтения или из-за паузы
+)
+
+// CacheMetrics - счётчики кеша. Реализация на Prometheus лежит в internal/metrics, service о ней не знает.
+type CacheMetrics interface {
+	// Read считает чтение кеша (cache - CacheReport или CacheBudgets, result - Read*).
+	Read(cache, result string)
+	// Write считает запись в кеш (result - Write*).
+	Write(cache, result string)
+	// InvalidationError: запись не смогла поднять ревизию пользователя (транзакция откатана).
+	InvalidationError()
+	// RevisionReadError: ревизию прочитать не удалось, ответ отдан из базы без кеша.
+	RevisionReadError()
+}
+
+type nopMetrics struct{}
+
+func (nopMetrics) Read(string, string)  {}
+func (nopMetrics) Write(string, string) {}
+func (nopMetrics) InvalidationError()   {}
+func (nopMetrics) RevisionReadError()   {}
 
 // Cache - хранилище JSON с TTL (в проде Redis). Если оно недоступно, сервис работает без него.
 type Cache interface {
 	GetJSON(ctx context.Context, key string, dst any) (bool, error)
 	SetJSON(ctx context.Context, key string, v any, ttl time.Duration) error
-	Delete(ctx context.Context, keys ...string) error
-	// DeleteByPrefix удаляет все ключи, начинающиеся с prefix (в Redis - SCAN MATCH prefix* и DEL, не KEYS).
-	DeleteByPrefix(ctx context.Context, prefix string) error
 }
 
 type cached struct {
 	Service
-	cache Cache
-	ttl   time.Duration
+	cache   Cache
+	revs    domain.RevisionRepository
+	ttl     time.Duration
+	metrics CacheMetrics
+	now     func() time.Time
+	// pausedUntil - момент (UnixNano), до которого кеш не используется после ошибки; 0 - пауза не открывалась.
+	// Состояние локально для реплики и безопасно для горутин.
+	pausedUntil atomic.Int64
 }
 
-// NewCached кеширует отчёт (ключ report:summary:<user>:<from>:<to>) и список бюджетов (ключ budgets:<user>) на 30 секунд.
-// Сброс: SetBudget удаляет список бюджетов пользователя; успешные AddTransaction и SetBudget, а также импорт (JSON и CSV),
-// принявший хотя бы одну транзакцию, удаляют все отчёты этого же пользователя (ключи report:summary:<user>:*), чужие ключи
-// не затрагиваются. Остальные методы проксируются.
-// Ошибки кеша только логируются, запрос берётся из inner.
-func NewCached(inner Service, c Cache) Service {
-	return &cached{Service: inner, cache: c, ttl: cacheTTL}
+// CachedOption настраивает декоратор кеша.
+type CachedOption func(*cached)
+
+// WithMetrics подключает счётчики кеша; по умолчанию они ничего не делают.
+func WithMetrics(m CacheMetrics) CachedOption {
+	return func(c *cached) {
+		if m != nil {
+			c.metrics = m
+		}
+	}
 }
 
-// userReportPrefix - префикс ключей отчётов одного пользователя: report:summary:<user>:. Сброс по нему не задевает
-// чужие ключи (в том числе у user 1 и 12: двоеточие после номера отделяет префиксы).
-func userReportPrefix(userID int64) string {
-	return reportKeyPrefix + strconv.FormatInt(userID, 10) + ":"
+// WithClock подменяет часы паузы после ошибки (для тестов).
+func WithClock(now func() time.Time) CachedOption {
+	return func(c *cached) { c.now = now }
 }
 
-func reportKey(userID int64, from, to time.Time) string {
-	return userReportPrefix(userID) + from.UTC().Format(dateLayout) + ":" + to.UTC().Format(dateLayout)
+// NewCached кеширует отчёт (ключ report:summary:<user>:r<ревизия>:<from>:<to>) и список бюджетов
+// (ключ budgets:<user>:r<ревизия>) на 30 секунд.
+//
+// Сброс кеша - через ревизию пользователя, а не удалением ключей. Ревизия лежит в PostgreSQL и растёт в той же транзакции,
+// что и запись (SetBudget, AddTransaction, импорт). Читатель сначала берёт ревизию N, потом считает отчёт, поэтому значение
+// под ключом rN не старее ревизии N. Любая запись после этого коммитит N+1, и все реплики сразу читают другой ключ.
+// Запоздавший SET под старой ревизией никто не прочитает, он истечёт по TTL. Запись Redis не трогает вообще,
+// поэтому его сбой ничего не ломает, а схема не использует ни SCAN, ни многоключевые команды и работает с Redis Cluster.
+//
+// Ошибки Redis только логируются и считаются в метриках, запрос берётся из inner. После ошибки на cachePause кеш
+// не используется. Остальные методы проксируются.
+func NewCached(inner Service, c Cache, revs domain.RevisionRepository, opts ...CachedOption) Service {
+	s := &cached{Service: inner, cache: c, revs: revs, ttl: cacheTTL, metrics: nopMetrics{}, now: time.Now}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
-func budgetsKey(userID int64) string {
-	return budgetsCachePrefix + strconv.FormatInt(userID, 10)
+func reportKey(userID int64, rev int64, from, to time.Time) string {
+	return reportKeyPrefix + strconv.FormatInt(userID, 10) + ":r" + strconv.FormatInt(rev, 10) + ":" +
+		from.UTC().Format(dateLayout) + ":" + to.UTC().Format(dateLayout)
 }
+
+func budgetsKey(userID int64, rev int64) string {
+	return budgetsCachePrefix + strconv.FormatInt(userID, 10) + ":r" + strconv.FormatInt(rev, 10)
+}
+
+// Записи Redis не трогают: новая ревизия делает старые ключи недостижимыми. Декоратор только считает ошибки Bump.
 
 func (s *cached) SetBudget(ctx context.Context, userID int64, b domain.Budget) error {
-	if err := s.Service.SetBudget(ctx, userID, b); err != nil {
-		return err
-	}
-	// один общий срок на оба сброса: зависший Redis задерживает ответ не дольше invalidateTimeout
-	ictx, cancel := invalidateContext(ctx)
-	defer cancel()
-	s.invalidateBudgets(ictx, userID)
-	s.invalidateReports(ictx, userID) // у отчёта меняются бюджет и процент
-	return nil
+	err := s.Service.SetBudget(ctx, userID, b)
+	s.countRevisionError(err)
+	return err
 }
 
 func (s *cached) AddTransaction(ctx context.Context, userID int64, tx domain.Transaction) (domain.Transaction, error) {
 	saved, err := s.Service.AddTransaction(ctx, userID, tx)
+	s.countRevisionError(err)
 	if err != nil {
 		return domain.Transaction{}, err
 	}
-	s.invalidateReportsBounded(ctx, userID)
 	return saved, nil
 }
 
-// ImportTransactions сбрасывает отчёты, если принята хотя бы одна транзакция, в том числе при частичной сводке
-// с ошибкой ctx: принятые элементы уже в базе.
 func (s *cached) ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
 	summary, err := s.Service.ImportTransactions(ctx, userID, txs, workers)
-	if summary.Accepted > 0 {
-		s.invalidateReportsBounded(ctx, userID)
-	}
+	s.countImportRevisionErrors(summary, err)
 	return summary, err
 }
 
-// ImportTransactionsCSV сбрасывает отчёты так же, как ImportTransactions.
 func (s *cached) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error) {
 	summary, err := s.Service.ImportTransactionsCSV(ctx, userID, data, workers)
-	if summary.Accepted > 0 {
-		s.invalidateReportsBounded(ctx, userID)
-	}
+	s.countImportRevisionErrors(summary, err)
 	return summary, err
 }
 
@@ -107,32 +155,19 @@ func (s *cached) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byt
 	return s.Service.ExportTransactionsCSV(ctx, userID)
 }
 
-// invalidateContext - контекст сброса кеша: значения ctx сохраняются, отмена запроса не действует, срок invalidateTimeout.
-func invalidateContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), invalidateTimeout)
-}
-
-// invalidateBudgets удаляет кешированный список бюджетов; ctx получен из invalidateContext, ошибка только логируется.
-func (s *cached) invalidateBudgets(ctx context.Context, userID int64) {
-	if err := s.cache.Delete(ctx, budgetsKey(userID)); err != nil {
-		log.Printf("cache invalidate %s: %v", budgetsKey(userID), err)
+// countRevisionError считает запись, не поднявшую ревизию: транзакция откатана, устаревшего кеша не остаётся.
+func (s *cached) countRevisionError(err error) {
+	if errors.Is(err, ErrRevisionBump) {
+		s.metrics.InvalidationError()
+		slog.Warn("cache revision bump failed, write rolled back", "err", err)
 	}
 }
 
-// invalidateReportsBounded сбрасывает отчёты пользователя со своим сроком invalidateTimeout.
-func (s *cached) invalidateReportsBounded(ctx context.Context, userID int64) {
-	ictx, cancel := invalidateContext(ctx)
-	defer cancel()
-	s.invalidateReports(ictx, userID)
-}
-
-// invalidateReports удаляет все кешированные отчёты. Данные уже записаны, поэтому сброс идёт и после отмены ctx
-// запроса (ctx приходит из invalidateContext). Ошибка только логируется:
-// в худшем случае отчёт отстаёт до истечения TTL.
-func (s *cached) invalidateReports(ctx context.Context, userID int64) {
-	prefix := userReportPrefix(userID)
-	if err := s.cache.DeleteByPrefix(ctx, prefix); err != nil {
-		log.Printf("cache invalidate %s*: %v", prefix, err)
+// countImportRevisionErrors считает каждую строку импорта, отклонённую из-за Bump (они лежат в сводке).
+func (s *cached) countImportRevisionErrors(summary domain.ImportSummary, err error) {
+	s.countRevisionError(err)
+	for _, e := range summary.Errors {
+		s.countRevisionError(e.Err)
 	}
 }
 
@@ -140,10 +175,14 @@ func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget
 	if err := domain.ValidateUserID(userID); err != nil {
 		return nil, err
 	}
-	key := budgetsKey(userID)
+	rev, ok := s.revision(ctx, userID)
+	if !ok {
+		return s.Service.ListBudgets(ctx, userID)
+	}
+	key := budgetsKey(userID, rev)
 	var hit []domain.Budget
-	ok, healthy := s.lookup(ctx, key, &hit)
-	if ok {
+	found, healthy := s.lookup(ctx, CacheBudgets, key, &hit)
+	if found {
 		for i := range hit {
 			hit[i].UserID = userID // в JSON кеша владельца нет: он уже в ключе
 		}
@@ -153,9 +192,7 @@ func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget
 	if err != nil {
 		return nil, err
 	}
-	if healthy {
-		s.store(ctx, key, budgets)
-	}
+	s.store(ctx, CacheBudgets, key, budgets, healthy)
 	return budgets, nil
 }
 
@@ -166,41 +203,84 @@ func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to ti
 	if err := validateInterval(from, to); err != nil {
 		return domain.ReportSummary{}, err
 	}
-	key := reportKey(userID, from, to)
-	var hit domain.ReportSummary
-	if ok, healthy := s.lookup(ctx, key, &hit); ok {
-		return hit, nil
-	} else if !healthy {
-		// кеш не ответил: считаем из базы и не тратим время на запись в него
+	// ревизия читается до расчёта отчёта: значение под ключом rN не старее N
+	rev, ok := s.revision(ctx, userID)
+	if !ok {
 		return s.Service.GetReportSummary(ctx, userID, from, to)
+	}
+	key := reportKey(userID, rev, from, to)
+	var hit domain.ReportSummary
+	found, healthy := s.lookup(ctx, CacheReport, key, &hit)
+	if found {
+		return hit, nil
 	}
 	report, err := s.Service.GetReportSummary(ctx, userID, from, to)
 	if err != nil {
 		return domain.ReportSummary{}, err
 	}
-	s.store(ctx, key, report)
+	s.store(ctx, CacheReport, key, report, healthy)
 	return report, nil
 }
 
-// lookup читает ключ из кеша не дольше cacheOpTimeout. ok - попадание; healthy=false, если кеш не ответил (ошибка
-// или таймаут): тогда запись результата в него не пробуют, чтобы недоступный Redis не задерживал ответ дважды.
-func (s *cached) lookup(ctx context.Context, key string, dst any) (ok, healthy bool) {
-	ctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
+// revision читает ревизию пользователя из базы. При ошибке кеш не используется: ответ берётся из inner.
+// Ошибка из-за отмены запроса клиентом сбоем хранилища не считается.
+func (s *cached) revision(ctx context.Context, userID int64) (int64, bool) {
+	rev, err := s.revs.Get(ctx, userID)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.metrics.RevisionReadError()
+			slog.Warn("cache: read user revision failed, serving from database", "user", userID, "err", err)
+		}
+		return 0, false
+	}
+	return rev, true
+}
+
+// paused сообщает, что после недавней ошибки Redis кеш не используется.
+func (s *cached) paused() bool {
+	return s.now().UnixNano() < s.pausedUntil.Load()
+}
+
+// openPause открывает паузу после ошибки Redis; Warn пишется один раз при открытии, а не на каждый запрос.
+func (s *cached) openPause(key string, err error) {
+	now := s.now()
+	if now.UnixNano() < s.pausedUntil.Load() {
+		return // уже открыта другим запросом
+	}
+	s.pausedUntil.Store(now.Add(cachePause).UnixNano())
+	slog.Warn("cache: Redis error, cache disabled for a while", "pause", cachePause, "key", key, "err", err)
+}
+
+// lookup читает ключ из кеша не дольше cacheOpTimeout. found - попадание; healthy=false, если кеш не ответил (ошибка,
+// таймаут или пауза): тогда запись результата в него не пробуют, чтобы недоступный Redis не задерживал ответ дважды.
+func (s *cached) lookup(ctx context.Context, kind, key string, dst any) (found, healthy bool) {
+	if s.paused() {
+		s.metrics.Read(kind, ReadBypass)
+		return false, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
 	defer cancel()
-	ok, err := s.cache.GetJSON(ctx, key, dst)
+	found, err := s.cache.GetJSON(cctx, key, dst)
 	switch {
 	case isDecodeError(err):
 		// испорченное или несовместимое значение - промах: кеш жив, результат из базы перезапишет ключ
-		log.Printf("cache decode error for %s, treating as miss: %v", key, err)
+		s.metrics.Read(kind, ReadError)
+		slog.Warn("cache: decode error, treating as miss", "key", key, "err", err)
 		return false, true
 	case err != nil:
-		log.Printf("cache error for %s, falling back to database: %v", key, err)
+		s.metrics.Read(kind, ReadError)
+		slog.Warn("cache: read error, falling back to database", "key", key, "err", err)
+		if ctx.Err() == nil { // отмена запроса клиентом не означает, что Redis болен
+			s.openPause(key, err)
+		}
 		return false, false
-	case ok:
-		log.Printf("cache hit %s", key)
+	case found:
+		s.metrics.Read(kind, ReadHit)
+		slog.Debug("cache hit", "key", key)
 		return true, true
 	default:
-		log.Printf("cache miss %s", key)
+		s.metrics.Read(kind, ReadMiss)
+		slog.Debug("cache miss", "key", key)
 		return false, true
 	}
 }
@@ -212,10 +292,21 @@ func isDecodeError(err error) bool {
 	return errors.As(err, &syn) || errors.As(err, &typ) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func (s *cached) store(ctx context.Context, key string, v any) {
-	ctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
-	defer cancel()
-	if err := s.cache.SetJSON(ctx, key, v, s.ttl); err != nil {
-		log.Printf("cache set %s: %v", key, err)
+// store пишет результат в кеш; healthy=false (чтение не удалось или пауза) - запись не пробуется.
+func (s *cached) store(ctx context.Context, kind, key string, v any, healthy bool) {
+	if !healthy || s.paused() {
+		s.metrics.Write(kind, WriteBypass)
+		return
 	}
+	cctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
+	defer cancel()
+	if err := s.cache.SetJSON(cctx, key, v, s.ttl); err != nil {
+		s.metrics.Write(kind, WriteError)
+		slog.Warn("cache: write error", "key", key, "err", err)
+		if ctx.Err() == nil {
+			s.openPause(key, err)
+		}
+		return
+	}
+	s.metrics.Write(kind, WriteOK)
 }
