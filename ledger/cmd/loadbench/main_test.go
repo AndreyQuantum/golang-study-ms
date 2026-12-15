@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,4 +185,22 @@ func TestMeasureFailsWhenLedgerDown(t *testing.T) {
 	// сервис, где каждый вызов падает: прогрев должен остановить прогон
 	err = measure(context.Background(), failing{}, cfg, func(string) (snapshot, error) { return nil, nil }, io.Discard)
 	assert.ErrorContains(t, err, "прогрев")
+}
+
+func TestWaitReadyDeadAddressFailsWithinTimeout(t *testing.T) {
+	conn, err := dial("127.0.0.1:1")
+	require.NoError(t, err)
+	defer conn.Close()
+	start := time.Now()
+	err = waitReady(context.Background(), conn, 500*time.Millisecond)
+	assert.Error(t, err)
+	assert.Less(t, time.Since(start), 3*time.Second, "ожидание ограничено одним -timeout, а не warmup/c*timeout")
+
+	// после этого запросы без WaitForReady падают сразу
+	cfg, err := parseFlags([]string{"-addr", "127.0.0.1:1", "-timeout", "1s", "-warmup", "40", "-c", "8"}, io.Discard)
+	require.NoError(t, err)
+	start = time.Now()
+	_, errs := runLoad(context.Background(), ledgerclient.New(conn), cfg, 40)
+	assert.Equal(t, int64(40), errs)
+	assert.Less(t, time.Since(start), 3*time.Second)
 }

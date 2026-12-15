@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc"
 )
 
-// TestDialWaitsForLedgerStart: первый RPC не падает Unavailable, пока ledger ещё стартует (сервер поднимается позже клиента).
+// TestDialWaitsForLedgerStart: waitReady ждёт, пока ledger ещё стартует (сервер поднимается позже клиента).
 func TestDialWaitsForLedgerStart(t *testing.T) {
 	// занимаем порт и сразу освобождаем: сервер поднимется на нём позже
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -41,12 +41,13 @@ func TestDialWaitsForLedgerStart(t *testing.T) {
 		_ = srv.Serve(lis)
 	}()
 
+	require.NoError(t, waitReady(context.Background(), conn, 15*time.Second))
 	cfg, err := parseFlags([]string{"-timeout", "15s"}, io.Discard)
 	require.NoError(t, err)
 	ctx, cancel := withTimeout(context.Background(), cfg)
 	defer cancel()
 	_, err = svc.ListBudgets(ctx, cfg.userID)
-	assert.NoError(t, err, "RPC дождался запуска сервера")
+	assert.NoError(t, err, "RPC после ожидания готовности")
 }
 
 // TestDialTimeoutWhenLedgerNeverStarts: ожидание готовности ограничено -timeout, а не бесконечно.
@@ -60,10 +61,8 @@ func TestDialTimeoutWhenLedgerNeverStarts(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	cfg, err := parseFlags([]string{"-timeout", "300ms"}, io.Discard)
-	require.NoError(t, err)
 	start := time.Now()
-	err = call(context.Background(), ledgerclient.New(conn), cfg)
+	err = waitReady(context.Background(), conn, 300*time.Millisecond)
 	assert.Error(t, err)
 	assert.Less(t, time.Since(start), 5*time.Second)
 }

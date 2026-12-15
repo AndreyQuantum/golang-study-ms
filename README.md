@@ -260,6 +260,7 @@ Gateway стартует и без ledger и auth (gRPC-соединения л�
 | `REDIS_DB` | `0` | номер базы Redis, в которой ledger хранит кеш |
 | `REDIS_PASSWORD` | пусто | пусто - Redis без пароля, иначе Redis стартует с `--requirepass`, ledger подключается с этим паролем |
 | `LEDGER_LOG_LEVEL` | `info` | уровень сообщений кеша ledger (`LOG_LEVEL` в контейнере, только `slog`); `debug` показывает hit и miss кеша |
+| `LEDGER_CACHE_BUDGETS` | `off` | кеш списка бюджетов в ledger (`on`/`off`, `true`/`false`, `1`/`0`); по умолчанию выключен, см. раздел Redis, «Измерение» |
 | `DB_PORT`, `REDIS_PORT`, `LEDGER_PORT`, `LEDGER_METRICS_PORT`, `AUTH_PORT` | `5432`, `6379`, `50051`, `9090`, `50052` | порты на хосте, публикуются только на `127.0.0.1` |
 | `GATEWAY_PORT` | `8080` | порт gateway на хосте |
 | `GATEWAY_BIND` | `0.0.0.0` | адрес публикации gateway: `0.0.0.0` - снаружи, `127.0.0.1` - только с самого сервера (за reverse proxy) |
@@ -580,7 +581,7 @@ docker compose exec redis redis-cli TTL "budgets:1:r$REV"           # не бо�
 метрики (серии, состояние, пробы, гистограммы в реестре и в текстовом выводе) - [ledger/internal/metrics](ledger/internal/metrics). Контракт `RevisionRepository` проходят memory и pg (`repotest`), миграцию `00005` проверяют `migrations/embed_test.go`, `app/migrate_test.go` (версия 5) и `app/migrate_userscope_test.go` (`TestMigration00005UserRevisions`: up/down).
 Атомарность записи и ревизии: spy-тесты порядка вызовов `TestAddTransactionIsAtomic` и `TestSetBudgetIsAtomic` (`service/service_test.go`) и `TestBumpFailureRollsBackWrite` на PostgreSQL (`repository/pg/revision_atomic_test.go`: ошибка `Bump` откатывает бюджет и расход).
 
-Кеш бюджетов: разбор `LEDGER_CACHE_BUDGETS` - `TestConfigFromEnvBudgetsCache` (`cache_test.go`); выключенный режим - `TestCachedListBudgetsBypassesCache` (без ревизии и Redis), включённый - `TestCachedListBudgetsAndRevision`, `TestCachedLateBudgetsSetDoesNotServeStale`, `TestCachedTwoReplicas` и пауза/проба на бюджетах; оба режима через `app` на miniredis - `TestOpenBudgetsCacheModes`, неверное значение - `TestOpenBadBudgetsCacheValue`; ожидание готовности ledger в `loadbench` - `TestDialWaitsForLedgerStart`.
+Кеш бюджетов: разбор `LEDGER_CACHE_BUDGETS` - `TestConfigFromEnvBudgetsCache` (`cache_test.go`); выключенный режим - `TestCachedListBudgetsBypassesCache` (без ревизии и Redis), включённый - `TestCachedListBudgetsAndRevision`, `TestCachedLateBudgetsSetDoesNotServeStale`, `TestCachedTwoReplicas` и пауза/проба на бюджетах; оба режима через `app` на miniredis - `TestOpenBudgetsCacheModes`, неверное значение - `TestOpenBadBudgetsCacheValue`; ожидание готовности ledger в `loadbench` - `TestDialWaitsForLedgerStart`, `TestWaitReadyDeadAddressFailsWithinTimeout`.
 
 **Тесты на настоящем Redis** ([cache_redis_test.go](ledger/internal/cache/cache_redis_test.go) и `TestCachedRealRedisPausedServer`) пропускаются, пока не задан `LEDGER_TEST_REDIS_ADDR` (в строгом режиме падают, см. [Тесты и покрытие](#тесты-и-покрытие)). Они проверяют `GET`/`SET`/TTL
 на живом сервере и поведение при `CLIENT PAUSE`: операции клиента возвращают ошибку не дольше 300 мс (таймауты клиента, без повторов), декоратор отвечает из PostgreSQL и открывает паузу.
@@ -628,10 +629,10 @@ cd ledger && LEDGER_TEST_REDIS_ADDR=127.0.0.1:26379 go test -count=1 ./internal/
 Для замера кеша бюджетов ledger запускается с `LEDGER_CACHE_BUDGETS=on`, без него `-method budgets` покажет только клиентские задержки пути из базы:
 
 ```sh
-docker run -d --name cashapp-test-pg -p 25432:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine   # если ещё не запущен
-docker run -d --name cashapp-test-redis -p 26379:6379 redis:7-alpine                                 # если ещё не запущен; Redis режима 1
-docker run -d --name bench-redis -p 26380:6379 redis:7-alpine                                         # Redis режима 2
-until docker exec cashapp-test-pg pg_isready -U postgres -q; do sleep 1; done                        # дождаться готовности PostgreSQL
+docker start cashapp-test-pg 2>/dev/null || docker run -d --name cashapp-test-pg -p 25432:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine   # запустить, если остановлен, или создать
+docker start cashapp-test-redis 2>/dev/null || docker run -d --name cashapp-test-redis -p 26379:6379 redis:7-alpine                                 # Redis режима 1
+docker start bench-redis 2>/dev/null || docker run -d --name bench-redis -p 26380:6379 redis:7-alpine                                               # Redis режима 2
+until docker exec cashapp-test-pg pg_isready -h 127.0.0.1 -U postgres -q; do sleep 1; done                        # дождаться готовности PostgreSQL
 docker exec cashapp-test-pg psql -U postgres -c "create database cashapp_bench"
 go build -o /tmp/ledger ./cmd/ledger && go build -o /tmp/loadbench ./cmd/loadbench
 export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:25432/cashapp_bench?sslmode=disable" REDIS_ADDR=127.0.0.1:26379 \
@@ -647,7 +648,7 @@ docker stop bench-redis
 for m in budgets report; do /tmp/loadbench -addr 127.0.0.1:50952 -metrics 127.0.0.1:59091 -method $m -n 3000 -c 8 -warmup 200; done
 ```
 
-`loadbench` печатает клиентские задержки, приращения счётчиков чтений кеша (по ним видно режим: `hit=3000` или `bypass=3000`) и по гистограммам `ledger_cache_*` число наблюдений, среднее, p50 и p95. Первый RPC ждёт готовности ledger (`WaitForReady`) не дольше `-timeout` (30 с по умолчанию), поэтому запуск сразу после старта ledger не падает с `Unavailable`. Флаги: `-h`.
+`loadbench` печатает клиентские задержки, приращения счётчиков чтений кеша (по ним видно режим: `hit=3000` или `bypass=3000`) и по гистограммам `ledger_cache_*` число наблюдений, среднее, p50 и p95. Перед нагрузкой `loadbench` один раз ждёт готовности ledger не дольше `-timeout` (30 с по умолчанию), поэтому запуск сразу после старта ledger не падает с `Unavailable`, а при недоступном ledger завершается за один `-timeout` (запросы нагрузки без ожидания падают сразу). Флаги: `-h`.
 Цифры режима «кеш тёплый» по бюджетам воспроизводит цикл с `LEDGER_CACHE_BUDGETS=on`; в режиме 2 бюджеты и отчёт идут в обход Redis (`bypass`), поэтому там измеряется путь из базы.
 
 ## Тесты и покрытие

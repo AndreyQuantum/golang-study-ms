@@ -8,7 +8,7 @@
 // Режим задаёт стенд, а не программа: Redis работает и кеш тёплый (путь попадания: ревизия + GET) либо Redis остановлен
 // (чистый путь из базы: source). Кеш списка бюджетов по умолчанию выключен: для замера метода budgets ledger запускают
 // с LEDGER_CACHE_BUDGETS=on (при выключенном кеше у budgets нет ни гистограмм, ни счётчиков, печатаются только клиентские
-// задержки). Первый RPC ждёт готовности ledger (WaitForReady) не дольше -timeout. Команда воспроизведения - в README.md, раздел Redis, «Измерение».
+// задержки). Перед нагрузкой один раз ждёт готовности ledger не дольше -timeout. Команда воспроизведения - в README.md, раздел Redis, «Измерение».
 package main
 
 import (
@@ -28,6 +28,7 @@ import (
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -52,7 +53,7 @@ type config struct {
 	seed        bool
 	budgets     int           // число бюджетов при засеве
 	txs         int           // число трат при засеве
-	rpcTimeout  time.Duration // предел одного RPC, включая ожидание готовности ledger
+	rpcTimeout  time.Duration // предел одного RPC и ожидания готовности ledger
 }
 
 // parseFlags разбирает флаги и проверяет их.
@@ -73,7 +74,7 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	fs.BoolVar(&c.seed, "seed", false, "засеять данные пользователя и выйти (повторный засев добавляет траты ещё раз)")
 	fs.IntVar(&c.budgets, "seed-budgets", 12, "число бюджетов при засеве")
 	fs.IntVar(&c.txs, "seed-txs", 2000, "число трат при засеве")
-	fs.DurationVar(&c.rpcTimeout, "timeout", 30*time.Second, "предел одного RPC; первый RPC ждёт, пока ledger начнёт принимать соединения")
+	fs.DurationVar(&c.rpcTimeout, "timeout", 30*time.Second, "предел одного RPC и однократного ожидания готовности ledger перед нагрузкой")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -121,6 +122,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer conn.Close()
+	if err := waitReady(ctx, conn, cfg.rpcTimeout); err != nil {
+		fmt.Fprintln(os.Stderr, "loadbench:", err)
+		os.Exit(1)
+	}
 	svc := ledgerclient.New(conn)
 	if cfg.seed {
 		err = seed(ctx, svc, cfg, os.Stdout)
@@ -133,15 +138,32 @@ func main() {
 	}
 }
 
-// dial создаёт клиента gRPC. WaitForReady: пока ledger стартует, RPC ждёт соединения, а не падает сразу Unavailable;
-// предел ожидания - контекст вызова (см. withTimeout).
+// dial создаёт клиента gRPC. Без WaitForReady: готовность ждёт один раз waitReady до нагрузки,
+// а при недоступном ledger каждый RPC падает Unavailable сразу, не растягивая прогон.
 func dial(addr string) (*grpc.ClientConn, error) {
-	return grpc.NewClient(addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))
+	return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 }
 
-// withTimeout ограничивает один RPC (и ожидание готовности ledger) значением -timeout.
+// waitReady один раз ждёт, пока соединение станет Ready, но не дольше timeout (0 - без предела, до отмены ctx).
+func waitReady(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	conn.Connect()
+	for {
+		st := conn.GetState()
+		if st == connectivity.Ready {
+			return nil
+		}
+		if !conn.WaitForStateChange(ctx, st) {
+			return fmt.Errorf("ledger %s недоступен (состояние %s): %w", conn.Target(), st, ctx.Err())
+		}
+	}
+}
+
+// withTimeout ограничивает один RPC значением -timeout.
 func withTimeout(ctx context.Context, cfg config) (context.Context, context.CancelFunc) {
 	if cfg.rpcTimeout <= 0 {
 		return ctx, func() {}
