@@ -8,7 +8,7 @@
 | Сервис    | Что делает |
 |-----------|------------|
 | `gateway` | HTTP API на chi (`:8080`): REST-эндпоинты, проверка JWT, Swagger UI. С PostgreSQL и Redis сам не работает: данные идут в ledger, регистрация и вход - в auth, оба по gRPC. |
-| `ledger`  | gRPC-сервис `ledger.v1.LedgerService` (`:50051`): транзакции и бюджеты с проверкой лимита, конкурентный отчёт, импорт пулом воркеров, CSV. PostgreSQL и кеш отчётов в Redis (ключи с ревизией пользователя; список бюджетов не кешируется), метрики кеша на `:9090`. |
+| `ledger`  | gRPC-сервис `ledger.v1.LedgerService` (`:50051`): транзакции и бюджеты с проверкой лимита, конкурентный отчёт, импорт пулом воркеров, CSV. PostgreSQL и кеш отчётов в Redis (ключи с ревизией пользователя; кеш списка бюджетов есть, но выключен по умолчанию, `LEDGER_CACHE_BUDGETS=on`), метрики кеша на `:9090`. |
 | `auth`    | gRPC-сервис `auth.v1.AuthService` (`:50052`): регистрация, вход, выдача и проверка JWT (HS256). Пользователи в PostgreSQL, пароли - bcrypt. |
 
 Каждый сервис - отдельный Go-модуль. `gateway` подключает `ledger` и `auth` через `replace => ../ledger` и `replace => ../auth` в `gateway/go.mod`,
@@ -238,6 +238,7 @@ Gateway стартует и без ledger и auth (gRPC-соединения л�
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME` | `localhost`, `5432`, `postgres`, `postgres`, `cashapp` | части DSN, `sslmode=disable` |
 | `REDIS_ADDR`       | `localhost:6379` | адрес Redis |
 | `REDIS_DB`, `REDIS_PASSWORD` | `0`, пусто | номер базы и пароль Redis |
+| `LEDGER_CACHE_BUDGETS` | `off` | кеш списка бюджетов (`ListBudgets`): `on`/`off`, `true`/`false`, `1`/`0`; по умолчанию выключен, потому что замер не показал выигрыша (раздел Redis, «Измерение»); неверное значение - ошибка старта; режим пишется в лог при старте |
 
 **auth**
 
@@ -349,7 +350,7 @@ grpcurl -plaintext -d '{"email":"demo@example.com","password":"secret123"}' loca
 идут в одной транзакции БД под `SELECT ... FOR UPDATE` строки бюджета, поэтому параллельные запросы не превышают лимит вместе. Деньги сравниваются
 в целых центах (`domain.Money`). Категория без бюджета не ограничена.
 
-**Кеш (Redis).** Отчёт кешируется под ключом `report:summary:<user>:r<ревизия>:<from>:<to>` на 30 секунд. Список бюджетов не кешируется: измерение показало, что кеш не окупается (раздел Redis, «Измерение»).
+**Кеш (Redis).** Отчёт кешируется под ключом `report:summary:<user>:r<ревизия>:<from>:<to>` на 30 секунд. Кеш списка бюджетов (`budgets:<user>:r<ревизия>`) реализован, но по умолчанию выключен: замер не показал выигрыша, включается `LEDGER_CACHE_BUDGETS=on` (раздел Redis, «Измерение»).
 Ревизия пользователя - счётчик в таблице `user_revisions` (PostgreSQL), который растёт в той же транзакции, что и запись (`AddTransaction`, `SetBudget`, импорт: bulk и CSV).
 Запись Redis не трогает вообще: ни `DEL`, ни `SCAN`. Следующее чтение берёт уже другую ревизию, то есть другой ключ, а старые ключи истекают по TTL.
 Hit и miss пишутся в лог на уровне Debug (`LOG_LEVEL=debug`), ошибки кеша - на Warn, счётчики hit, miss, error и ошибок инвалидации отдаёт `GET /metrics`.
@@ -449,11 +450,11 @@ curl -X POST "http://localhost:8080/api/transactions/import?workers=1" -H "Autho
 | Требование задания | Как сделано | Где в коде |
 |--------------------|-------------|------------|
 | Пакет для работы с Redis, официальный клиент | пакет `cache` с методами `Ping`, `GetJSON`, `SetJSON`; клиент `github.com/redis/go-redis/v9`; таймауты операций около 250 мс | `ledger/internal/cache/cache.go` (`New`, `redisOptions`) |
-| Конфигурация из окружения | `REDIS_ADDR` (по умолчанию `localhost:6379`), `REDIS_DB` (`0`, неверное значение - ошибка старта), `REDIS_PASSWORD` (необязателен) | `cache.ConfigFromEnv` |
+| Конфигурация из окружения | `REDIS_ADDR` (по умолчанию `localhost:6379`), `REDIS_DB` (`0`, неверное значение - ошибка старта), `REDIS_PASSWORD` (необязателен), `LEDGER_CACHE_BUDGETS` (`off`; `on`/`off`, `true`/`false`, `1`/`0`, неверное значение - ошибка старта) | `cache.ConfigFromEnv` |
 | Подключение при старте, лог | `connected to Redis (<addr>, db <n>)`, например `connected to Redis (redis:6379, db 0)` | `ledger/internal/app/app.go`, `app.New` |
 | Поведение без Redis | предупреждение `WARNING: Redis unavailable at startup, running without cache ...`, сервис работает с PostgreSQL, ошибки кеша только логируются | `app.New`, `cached.lookup` |
 | Кеш `GetReportSummary` | ключ `report:summary:<user>:r<ревизия>:<from>:<to>`, даты `YYYY-MM-DD`, значение - JSON, TTL 30 с. Hit - ответ из кеша (`cache hit ...`, Debug), miss - расчёт в PostgreSQL и `SET` с TTL (`cache miss ...`, Debug) | `cached.GetReportSummary`, `reportKey`, `cacheTTL` |
-| Кеш `ListBudgets` | убран по результатам измерения: путь попадания (ревизия + `GET`) не быстрее самого списка из PostgreSQL (отношение 1.60 при пороге 0.8, подраздел «Измерение»); `ListBudgets` идёт прямо в базу, ключа `budgets:` и метки `cache="budgets"` нет | `cached.ListBudgets` |
+| Кеш `ListBudgets` | реализован, **выключен по умолчанию**: ключ `budgets:<user>:r<ревизия>` (JSON, TTL 30 с, ревизия и пауза как у отчёта), метрики с `cache="budgets"`. `LEDGER_CACHE_BUDGETS=on` включает. Причина: замер показал, что на текущих объёмах путь попадания (ревизия + `GET`, 1.57 мс) не быстрее самого списка из PostgreSQL (0.99 мс), отношение 1.60 при пороге 0.8 (подраздел «Измерение»). Выключенный `ListBudgets` идёт прямо в базу, без ревизии и Redis | `cached.ListBudgets`, `service.WithBudgetsCache`, `cache.ConfigFromEnv` |
 | Сверх задания: сброс через ревизию | `SetBudget`, `AddTransaction` и импорт поднимают `user_revisions.revision` в своей транзакции; ключи не удаляются, `SCAN` и многоключевых команд нет | `RevisionRepository.Bump`, `service.SetBudget`, `service.AddTransaction`, миграция `00005_user_revisions.sql` |
 | Сверх задания: метрики | `ledger_cache_reads_total{cache,result}` (hit, miss, error, bypass), `ledger_cache_writes_total{cache,result}` (ok, error, bypass), `ledger_cache_invalidation_errors_total`, `ledger_cache_revision_read_errors_total`, состояние `ledger_cache_state`, пробы `ledger_cache_probes_total`, гистограммы времени операций, чтения ревизии и расчёта из базы; `GET /metrics` на `LEDGER_METRICS_ADDR` | `internal/metrics`, `cmd/ledger` |
 | Сверх задания: пауза после ошибки и half-open | после ошибки Redis (сеть, таймаут) кеш не используется 2 секунды, чтение и запись считаются как `bypass`, ревизия не читается; после паузы один пробный запрос проверяет Redis, остальные ещё идут в базу | `cached.admit`, `gate`, `openPause`, `cachePause` |
@@ -489,7 +490,7 @@ curl -X POST "http://localhost:8080/api/transactions/import?workers=1" -H "Autho
 по именам (у новых в ключе есть `:r<ревизия>`), так что перепутать формат значений нельзя; после замены последней старой реплики устаревание исчезает само.
 
 **Метрики.** `GET /metrics` на `LEDGER_METRICS_ADDR` (по умолчанию `:9090`, в compose - `127.0.0.1:9090`): собственный реестр `prometheus/client_golang` с Go- и process-коллекторами.
-Все серии видны сразу, с нулями: метки (`cache` - сейчас только `report`, `result`) ограничены фиксированным набором, идентификаторов пользователей среди них нет.
+Все серии видны сразу, с нулями: метки (`cache` - `report` или `budgets`, серии `budgets` растут только при `LEDGER_CACHE_BUDGETS=on`; `result`) ограничены фиксированным набором, идентификаторов пользователей среди них нет.
 
 | Метрика | Что считает |
 |---------|-------------|
@@ -557,6 +558,19 @@ docker compose exec redis redis-cli --scan --pattern 'report:summary:1:*'       
 docker compose exec db psql -U postgres cashapp -c 'select * from user_revisions'         # ревизии пользователей
 ```
 
+Кеш списка бюджетов по умолчанию выключен (`LEDGER_CACHE_BUDGETS=off`), поэтому ключей `budgets:*` в Redis нет. С флагом они появляются:
+
+```sh
+LEDGER_CACHE_BUDGETS=on docker compose up -d --wait ledger         # лог: budgets list cache: on
+curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null   # miss
+curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null   # hit
+curl -s 127.0.0.1:9090/metrics | grep 'ledger_cache_reads_total{cache="budgets"'
+REV=$(docker compose exec -T db psql -U postgres cashapp -Atc "select coalesce((select revision from user_revisions where user_id=1),0)")
+docker compose exec redis redis-cli --scan --pattern 'budgets:1:*'
+docker compose exec redis redis-cli GET "budgets:1:r$REV"           # список бюджетов в JSON
+docker compose exec redis redis-cli TTL "budgets:1:r$REV"           # не больше 30
+```
+
 Свежесть сразу после записи: добавьте транзакцию и повторите отчёт за тот же период, не дожидаясь 30 секунд: новая трата уже в отчёте (miss, ключ с новой ревизией).
 
 **Тесты кеша.** Без настоящего Redis работают тесты на miniredis и in-memory fakeCache: [ledger/internal/cache/cache_test.go](ledger/internal/cache/cache_test.go) (клиент: конфигурация, JSON, TTL, недоступный сервер),
@@ -565,6 +579,8 @@ docker compose exec db psql -U postgres cashapp -c 'select * from user_revisions
 [cached_pause_test.go](ledger/internal/service/cached_pause_test.go) (пауза после ошибки на подменённых часах, метрики), [cached_halfopen_test.go](ledger/internal/service/cached_halfopen_test.go) (при 20 параллельных запросах после паузы идёт ровно один `GET`, пока он заблокирован; успешная проба закрывает кеш, неудачная открывает паузу заново, отменённая и проба без вердикта освобождают слот; запись гистограмм) и [revision_test.go](ledger/internal/service/revision_test.go) (ревизия растёт на записи, отклонённая запись её не трогает, импорт поднимает на число принятых);
 метрики (серии, состояние, пробы, гистограммы в реестре и в текстовом выводе) - [ledger/internal/metrics](ledger/internal/metrics). Контракт `RevisionRepository` проходят memory и pg (`repotest`), миграцию `00005` проверяют `migrations/embed_test.go`, `app/migrate_test.go` (версия 5) и `app/migrate_userscope_test.go` (`TestMigration00005UserRevisions`: up/down).
 Атомарность записи и ревизии: spy-тесты порядка вызовов `TestAddTransactionIsAtomic` и `TestSetBudgetIsAtomic` (`service/service_test.go`) и `TestBumpFailureRollsBackWrite` на PostgreSQL (`repository/pg/revision_atomic_test.go`: ошибка `Bump` откатывает бюджет и расход).
+
+Кеш бюджетов: разбор `LEDGER_CACHE_BUDGETS` - `TestConfigFromEnvBudgetsCache` (`cache_test.go`); выключенный режим - `TestCachedListBudgetsBypassesCache` (без ревизии и Redis), включённый - `TestCachedListBudgetsAndRevision`, `TestCachedLateBudgetsSetDoesNotServeStale`, `TestCachedTwoReplicas` и пауза/проба на бюджетах; оба режима через `app` на miniredis - `TestOpenBudgetsCacheModes`, неверное значение - `TestOpenBadBudgetsCacheValue`; ожидание готовности ledger в `loadbench` - `TestDialWaitsForLedgerStart`.
 
 **Тесты на настоящем Redis** ([cache_redis_test.go](ledger/internal/cache/cache_redis_test.go) и `TestCachedRealRedisPausedServer`) пропускаются, пока не задан `LEDGER_TEST_REDIS_ADDR` (в строгом режиме падают, см. [Тесты и покрытие](#тесты-и-покрытие)). Они проверяют `GET`/`SET`/TTL
 на живом сервере и поведение при `CLIENT PAUSE`: операции клиента возвращают ошибку не дольше 300 мс (таймауты клиента, без повторов), декоратор отвечает из PostgreSQL и открывает паузу.
@@ -578,7 +594,7 @@ cd ledger && LEDGER_TEST_REDIS_ADDR=127.0.0.1:26379 go test -count=1 ./internal/
 ### Измерение: нужен ли кеш бюджетов и отчёта
 
 Кеш добавляет к чтению запрос ревизии в PostgreSQL и `GET` в Redis. Окупается он, только если эти два шага быстрее расчёта из базы. Правило решения записали до замера:
-если у бюджетов среднее (ревизия + `GET`) не меньше 0.8 от среднего `source` (расчёт из базы через inner), то есть кеш экономит меньше 20%, кеш бюджетов убирается.
+если у бюджетов среднее (ревизия + `GET`) не меньше 0.8 от среднего `source` (расчёт из базы через inner), то есть кеш экономит меньше 20%, кеш бюджетов выключается по умолчанию.
 Для отчёта то же отношение считается, но кеш отчёта остаётся в любом случае (он требование задания): цифры только записываются.
 
 **Как измеряли.** Не на стенде compose, а на локальных бинарях против тестовых контейнеров: ledger (`go build ./cmd/ledger`) запущен на хосте (Windows 11), PostgreSQL 17 и Redis 7 - контейнеры Docker Desktop на том же компьютере, база `cashapp_bench`.
@@ -600,35 +616,39 @@ cd ledger && LEDGER_TEST_REDIS_ADDR=127.0.0.1:26379 go test -count=1 ./internal/
 
 | Кеш | (ревизия + `GET`) / `source` | Порог 0.8 | Решение |
 |-----|-----------------------------:|-----------|---------|
-| бюджеты | 1.573 / 0.986 = **1.60** | не меньше 0.8 | кеш убран |
+| бюджеты | 1.573 / 0.986 = **1.60** | не меньше 0.8 | кеш выключен по умолчанию (`LEDGER_CACHE_BUDGETS=off`) |
 | отчёт | 1.576 / 8.573 = **0.18** | - | кеш остаётся: попадание быстрее расчёта примерно в 5.4 раза |
 
-**Вывод.** Список бюджетов (12 строк по индексу `(user_id, category)`) PostgreSQL отдаёт за 0.99 мс, а один запрос ревизии (0.97 мс) уже столько же стоит: кеш бюджетов был медленнее базы (1.60 при пороге 0.8; клиентская задержка 1.75 мс против 1.15 мс).
-Поэтому `ListBudgets` в декораторе идёт прямо в inner, без ревизии и Redis, а ключ `budgets:` и метка `cache="budgets"` удалены вместе с тестами (замена - `TestCachedListBudgetsBypassesCache`).
+**Вывод.** Список бюджетов (12 строк по индексу `(user_id, category)`) PostgreSQL отдаёт за 0.99 мс, а один запрос ревизии (0.97 мс) уже столько же стоит: кеш бюджетов оказался медленнее базы (1.60 при пороге 0.8; клиентская задержка 1.75 мс против 1.15 мс).
+Поэтому кеш бюджетов по умолчанию выключен (`LEDGER_CACHE_BUDGETS=off`): `ListBudgets` в декораторе идёт прямо в inner, без ревизии и Redis (`TestCachedListBudgetsBypassesCache`). Код кеша остаётся (он требование задания): `LEDGER_CACHE_BUDGETS=on` включает его с ключом `budgets:<user>:r<ревизия>` и метками `cache="budgets"`, тесты обоих режимов есть (`TestOpenBudgetsCacheModes` через `app` на miniredis, `TestCachedListBudgetsAndRevision` и др. в `service`). Решение стоит пересмотреть, если списки бюджетов или задержка PostgreSQL заметно вырастут: тогда тот же замер с `LEDGER_CACHE_BUDGETS=on` покажет, окупается ли кеш.
 Отчёт за 3 месяца по 2000 тратам считается 8.6 мс, попадание в кеш стоит 1.6 мс (отношение 0.18): при стопроцентном попадании это в 5.4 раза дешевле расчёта. Реальная экономия зависит от доли попаданий: промах стоит ревизия + `GET` + `source` + `SET`, поэтому кеш окупается при доле попаданий выше примерно (ревизия + `GET`) / `source`, около 18%. Цифра 82% - верхняя граница при 100% попаданий, а не фактическая экономия.
 Оговорка: в прогоне «Redis остановлен» по отчёту одна из проб после паузы упёрлась в таймаут 300 мс (счётчик `error=1`, остальные 2999 запросов - `bypass`); на среднее `source` это не влияет, `source` считает только расчёты из базы.
 
-**Воспроизведение** (из каталога `ledger`; контейнеры ниже поднимаются командами из этого блока; Redis для режима «остановлен» берётся отдельный и останавливается после старта ledger):
+**Воспроизведение** (из каталога `ledger`; контейнеры ниже поднимаются командами из этого блока; Redis для режима «остановлен» берётся отдельный и останавливается после старта ledger).
+Для замера кеша бюджетов ledger запускается с `LEDGER_CACHE_BUDGETS=on`, без него `-method budgets` покажет только клиентские задержки пути из базы:
 
 ```sh
 docker run -d --name cashapp-test-pg -p 25432:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine   # если ещё не запущен
-docker run -d --name cashapp-test-redis -p 26379:6379 redis:7-alpine                                 # Redis режима 1
+docker run -d --name cashapp-test-redis -p 26379:6379 redis:7-alpine                                 # если ещё не запущен; Redis режима 1
 docker run -d --name bench-redis -p 26380:6379 redis:7-alpine                                         # Redis режима 2
+until docker exec cashapp-test-pg pg_isready -U postgres -q; do sleep 1; done                        # дождаться готовности PostgreSQL
 docker exec cashapp-test-pg psql -U postgres -c "create database cashapp_bench"
 go build -o /tmp/ledger ./cmd/ledger && go build -o /tmp/loadbench ./cmd/loadbench
 export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:25432/cashapp_bench?sslmode=disable" REDIS_ADDR=127.0.0.1:26379 \
-  LEDGER_GRPC_ADDR=127.0.0.1:50951 LEDGER_METRICS_ADDR=127.0.0.1:59090
+  LEDGER_GRPC_ADDR=127.0.0.1:50951 LEDGER_METRICS_ADDR=127.0.0.1:59090 LEDGER_CACHE_BUDGETS=on
 /tmp/ledger -migrate &                                                  # режим 1: Redis работает
+until curl -sf http://127.0.0.1:59090/metrics > /dev/null; do sleep 1; done   # дождаться запуска ledger (после миграций)
 /tmp/loadbench -addr 127.0.0.1:50951 -metrics 127.0.0.1:59090 -seed      # 12 бюджетов и 2000 трат, пользователь 9001
 for m in budgets report; do /tmp/loadbench -addr 127.0.0.1:50951 -metrics 127.0.0.1:59090 -method $m -n 3000 -c 8 -warmup 200; done
 # режим 2: второй ledger на своём Redis, после старта остановить этот Redis и повторить цикл с адресами второго ledger
 REDIS_ADDR=127.0.0.1:26380 LEDGER_GRPC_ADDR=127.0.0.1:50952 LEDGER_METRICS_ADDR=127.0.0.1:59091 /tmp/ledger &
+until curl -sf http://127.0.0.1:59091/metrics > /dev/null; do sleep 1; done
 docker stop bench-redis
-for m in report; do /tmp/loadbench -addr 127.0.0.1:50952 -metrics 127.0.0.1:59091 -method $m -n 3000 -c 8 -warmup 200; done
+for m in budgets report; do /tmp/loadbench -addr 127.0.0.1:50952 -metrics 127.0.0.1:59091 -method $m -n 3000 -c 8 -warmup 200; done
 ```
 
-`loadbench` печатает клиентские задержки, приращения счётчиков чтений кеша (по ним видно режим: `hit=3000` или `bypass=3000`) и по гистограммам `ledger_cache_*` число наблюдений, среднее, p50 и p95. Флаги: `-h`.
-Кеш бюджетов в ходе измерения ещё был в коде (коммит `c097c33`, до его удаления), поэтому цифры режима «кеш тёплый» по бюджетам воспроизводятся только на том коммите; на текущем коде метрик `cache="budgets"` нет, а цикл `-method report` и режим 2 работают как раньше.
+`loadbench` печатает клиентские задержки, приращения счётчиков чтений кеша (по ним видно режим: `hit=3000` или `bypass=3000`) и по гистограммам `ledger_cache_*` число наблюдений, среднее, p50 и p95. Первый RPC ждёт готовности ledger (`WaitForReady`) не дольше `-timeout` (30 с по умолчанию), поэтому запуск сразу после старта ledger не падает с `Unavailable`. Флаги: `-h`.
+Цифры режима «кеш тёплый» по бюджетам воспроизводит цикл с `LEDGER_CACHE_BUDGETS=on`; в режиме 2 бюджеты и отчёт идут в обход Redis (`bypass`), поэтому там измеряется путь из базы.
 
 ## Тесты и покрытие
 

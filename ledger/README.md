@@ -1,7 +1,7 @@
 # Ledger
 
 Учёт транзакций и бюджетов по категориям - отдельный gRPC-сервис `ledger.v1.LedgerService` (`cmd/ledger`, порт 50051). Данные хранятся в PostgreSQL,
-отчёты кешируются в Redis на 30 секунд (ключ содержит ревизию пользователя из PostgreSQL; список бюджетов не кешируется), метрики кеша отдаёт HTTP `GET /metrics`. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
+отчёты кешируются в Redis на 30 секунд (ключ содержит ревизию пользователя из PostgreSQL; кеш списка бюджетов есть, но выключен по умолчанию, `LEDGER_CACHE_BUDGETS=on`), метрики кеша отдаёт HTTP `GET /metrics`. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
 (`internal/grpcserver`, `internal/grpcconv`). Наружу модуль отдаёт публичные пакеты: корневой `ledger` (только контракт: интерфейс `Service`, типы, ошибки, `CheckValid`, `LoadBudgets`),
 сгенерированный код `api/ledgerv1` (сам контракт - [proto/ledger/v1/ledger.proto](../proto/ledger/v1/ledger.proto) в корне репозитория), gRPC-клиент `ledgerclient`, которым пользуется `gateway`,
 `ledgerapp` (фабрики с БД) и `ledgertest` (сервис в памяти для тестов). Фабрики вынесены из корневого пакета, чтобы gateway, импортирующий `ledger`, не получал транзитивно
@@ -70,6 +70,7 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 | `REDIS_ADDR`     | `localhost:6379` | адрес Redis                                                |
 | `REDIS_DB`       | `0`          | номер базы Redis                                               |
 | `REDIS_PASSWORD` | пусто        | пароль Redis, если нужен (в compose задаётся тем же `REDIS_PASSWORD` из `.env`) |
+| `LEDGER_CACHE_BUDGETS` | `off`  | кеш списка бюджетов: `on`/`off`, `true`/`false`, `1`/`0`; неверное значение - ошибка старта; режим пишется в лог при старте (`budgets list cache: on/off`) |
 
 ## Запуск
 
@@ -160,8 +161,9 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 | Ключ                                      | Что хранит         | TTL | Как устаревает |
 |-------------------------------------------|--------------------|-----|----------------|
 | `report:summary:<user>:r<ревизия>:<from>:<to>` | отчёт за интервал | 30s | запись поднимает ревизию пользователя: следующее чтение берёт другой ключ |
+| `budgets:<user>:r<ревизия>`               | список бюджетов (только при `LEDGER_CACHE_BUDGETS=on`) | 30s | так же |
 
-Список бюджетов (`ListBudgets`) не кешируется: измерение показало, что кеш не окупается (корневой README, раздел Redis, «Измерение»).
+Кеш списка бюджетов (`ListBudgets`) выключен по умолчанию: замер показал, что на текущих объёмах он не окупается (корневой README, раздел Redis, «Измерение»). Выключенный `ListBudgets` идёт прямо в базу, без чтения ревизии и Redis. `LEDGER_CACHE_BUDGETS=on` включает его (опция декоратора `service.WithBudgetsCache`), тогда он работает как кеш отчёта: ревизия, пауза, half-open и метрики с `cache="budgets"`.
 
 **Ревизия пользователя** - счётчик в таблице `user_revisions` (`RevisionRepository`: `Bump` и `Get`; нет строки - 0). `SetBudget` (в `WithinTx`: `Upsert`, затем `Bump`),
 `AddTransaction` (после `Expenses.Add`) и импорт (через `AddTransaction`, ревизия растёт на число принятых) поднимают ее в той же транзакции, что и запись, последней операцией:
@@ -184,7 +186,7 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 
 | Метрика | Значения |
 |---------|----------|
-| `ledger_cache_reads_total{cache,result}` | `cache` - `report` (список бюджетов не кешируется); `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
+| `ledger_cache_reads_total{cache,result}` | `cache` - `report` или `budgets` (серии `budgets` растут только при `LEDGER_CACHE_BUDGETS=on`); `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
 | `ledger_cache_writes_total{cache,result}` | `ok`, `error`, `bypass` (запись не пробовали после неудачного чтения или из-за паузы) |
 | `ledger_cache_invalidation_errors_total` | не удалось поднять ревизию, запись откатана |
 | `ledger_cache_revision_read_errors_total` | не удалось прочитать ревизию, ответ без кеша |

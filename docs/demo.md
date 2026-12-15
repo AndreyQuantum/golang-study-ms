@@ -205,6 +205,8 @@ curl -s 127.0.0.1:9090/metrics | grep 'ledger_cache_reads_total{cache="report"'
 поэтому его повтор тоже даёт hit. Кеш сбрасывается после добавления трат, импорта с принятыми строками и изменения бюджета: запись поднимает ревизию пользователя,
 и следующий запрос берёт другой ключ (`report:summary:<user>:r<ревизия>:...`), удалять ключи не нужно.
 
+Кеш списка бюджетов (`GET /api/budgets`) по умолчанию выключен: замер показал, что на текущих объёмах он не быстрее базы (README, раздел Redis, «Измерение»). Чтобы увидеть его в работе, пересоздайте ledger с `LEDGER_CACHE_BUDGETS=on` (`LEDGER_CACHE_BUDGETS=on docker compose up -d --wait ledger`): два запроса `GET /api/budgets` дадут `ledger_cache_reads_total{cache="budgets",result="miss"}` и `...result="hit"`, а в Redis появится ключ `budgets:<user>:r<ревизия>`.
+
 Hit и miss построчно пишутся в лог на уровне Debug. Пересоздайте ledger с `LEDGER_LOG_LEVEL=debug` (контейнер создаётся заново: прежний лог и счётчики `/metrics` обнуляются), затем сделайте те же два запроса отчёта и только после этого смотрите лог:
 
 ```sh
