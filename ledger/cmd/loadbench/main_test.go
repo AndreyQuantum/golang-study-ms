@@ -24,6 +24,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 	assert.Equal(t, methodReport, c.method)
 	assert.Equal(t, "2026-01-01", c.from.Format(dateLayout))
 	assert.False(t, c.seed)
+	assert.Equal(t, 30*time.Second, c.rpcTimeout)
 }
 
 func TestParseFlagsValues(t *testing.T) {
@@ -47,6 +48,7 @@ func TestParseFlagsErrors(t *testing.T) {
 		"пользователь":   {"-user", "0"},
 		"лишнее":         {"extra"},
 		"засев":          {"-seed-txs", "0"},
+		"таймаут":        {"-timeout", "0s"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := parseFlags(args, io.Discard)
@@ -164,11 +166,13 @@ func TestSeedAndMeasureInMemory(t *testing.T) {
 		require.NoError(t, measure(context.Background(), svc, cfg, fake, &out))
 		assert.Contains(t, out.String(), "успешно 40, ошибок 0")
 		assert.Contains(t, out.String(), "клиент (end-to-end)")
+		assert.Contains(t, out.String(), "source (расчёт из базы)")
 		if m == methodReport {
-			assert.Contains(t, out.String(), "source (расчёт из базы)")
+			assert.NotContains(t, out.String(), "кеш бюджетов выключен")
 		} else {
-			assert.Contains(t, out.String(), "мимо кеша")
-			assert.NotContains(t, out.String(), "source (расчёт из базы)")
+			// в образце метрик нет чтений cache="budgets": так выглядит ledger без LEDGER_CACHE_BUDGETS=on
+			assert.Contains(t, out.String(), "кеш бюджетов выключен")
+			assert.Contains(t, out.String(), "cache=budgets")
 		}
 	}
 	assert.Equal(t, 4, scrapes, "по два снимка метрик на прогон")

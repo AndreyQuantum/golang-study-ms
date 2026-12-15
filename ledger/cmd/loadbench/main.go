@@ -1,12 +1,14 @@
-// Команда loadbench - нагрузка на gRPC ledger и снятие метрик кеша: помогает ответить, окупается ли кеш отчёта (кеш бюджетов убран по итогам замера, ListBudgets идёт мимо кеша).
+// Команда loadbench - нагрузка на gRPC ledger и снятие метрик кеша: помогает ответить, окупается ли кеш отчёта и кеш списка бюджетов.
 //
 // Что делает: при -seed засевает данные пользователя (бюджеты и траты за период), затем шлёт -n запросов
-// (методы report или budgets; у budgets гистограмм кеша нет) в -c параллельных потоках после прогрева, снимает GET /metrics до и после прогона и
+// (методы report или budgets) в -c параллельных потоках после прогрева, снимает GET /metrics до и после прогона и
 // печатает клиентские задержки (среднее, p50, p95, p99 по точной выборке) и по приращению гистограмм
 // ledger_cache_* среднее (sum/count) и p50/p95 (оценка по бакетам): чтение ревизии, GET и SET в Redis, расчёт из базы (source),
 // а также приращение счётчиков чтений кеша (hit, miss, bypass, error): по ним видно, в каком режиме прошёл прогон.
 // Режим задаёт стенд, а не программа: Redis работает и кеш тёплый (путь попадания: ревизия + GET) либо Redis остановлен
-// (чистый путь из базы: source). Команда воспроизведения - в README.md, раздел Redis, «Измерение».
+// (чистый путь из базы: source). Кеш списка бюджетов по умолчанию выключен: для замера метода budgets ledger запускают
+// с LEDGER_CACHE_BUDGETS=on (при выключенном кеше у budgets нет ни гистограмм, ни счётчиков, печатаются только клиентские
+// задержки). Первый RPC ждёт готовности ledger (WaitForReady) не дольше -timeout. Команда воспроизведения - в README.md, раздел Redis, «Измерение».
 package main
 
 import (
@@ -48,8 +50,9 @@ type config struct {
 	method      string
 	from, to    time.Time // период отчёта и разброс трат при засеве
 	seed        bool
-	budgets     int // число бюджетов при засеве
-	txs         int // число трат при засеве
+	budgets     int           // число бюджетов при засеве
+	txs         int           // число трат при засеве
+	rpcTimeout  time.Duration // предел одного RPC, включая ожидание готовности ledger
 }
 
 // parseFlags разбирает флаги и проверяет их.
@@ -64,12 +67,13 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	fs.IntVar(&c.n, "n", 3000, "число измеряемых запросов")
 	fs.IntVar(&c.conc, "c", 8, "параллельность")
 	fs.IntVar(&c.warmup, "warmup", 200, "число прогревочных запросов до замера")
-	fs.StringVar(&c.method, "method", methodReport, "метод: report (с гистограммами кеша) или budgets (кеша нет, только клиентские задержки)")
+	fs.StringVar(&c.method, "method", methodReport, "метод: report или budgets (для гистограмм кеша бюджетов ledger запускают с LEDGER_CACHE_BUDGETS=on, иначе только клиентские задержки)")
 	fs.StringVar(&from, "from", "2026-01-01", "начало периода отчёта и засева (YYYY-MM-DD)")
 	fs.StringVar(&to, "to", "2026-03-31", "конец периода отчёта и засева (YYYY-MM-DD)")
 	fs.BoolVar(&c.seed, "seed", false, "засеять данные пользователя и выйти (повторный засев добавляет траты ещё раз)")
 	fs.IntVar(&c.budgets, "seed-budgets", 12, "число бюджетов при засеве")
 	fs.IntVar(&c.txs, "seed-txs", 2000, "число трат при засеве")
+	fs.DurationVar(&c.rpcTimeout, "timeout", 30*time.Second, "предел одного RPC; первый RPC ждёт, пока ledger начнёт принимать соединения")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -92,6 +96,8 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 		return config{}, errors.New("-user должен быть положительным")
 	case c.n <= 0 || c.conc <= 0 || c.warmup < 0:
 		return config{}, errors.New("-n и -c должны быть положительными, -warmup не отрицательным")
+	case c.rpcTimeout <= 0:
+		return config{}, errors.New("-timeout должен быть положительным")
 	case c.budgets <= 0 || c.txs <= 0:
 		return config{}, errors.New("-seed-budgets и -seed-txs должны быть положительными")
 	}
@@ -109,7 +115,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "loadbench:", err)
 		os.Exit(2)
 	}
-	conn, err := grpc.NewClient(cfg.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := dial(cfg.addr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loadbench:", err)
 		os.Exit(1)
@@ -127,12 +133,31 @@ func main() {
 	}
 }
 
+// dial создаёт клиента gRPC. WaitForReady: пока ledger стартует, RPC ждёт соединения, а не падает сразу Unavailable;
+// предел ожидания - контекст вызова (см. withTimeout).
+func dial(addr string) (*grpc.ClientConn, error) {
+	return grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))
+}
+
+// withTimeout ограничивает один RPC (и ожидание готовности ledger) значением -timeout.
+func withTimeout(ctx context.Context, cfg config) (context.Context, context.CancelFunc) {
+	if cfg.rpcTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, cfg.rpcTimeout)
+}
+
 // seed засевает пользователя: бюджеты с огромным лимитом (траты не должны упираться в 409) и траты, равномерно по периоду.
 func seed(ctx context.Context, svc ledger.Service, cfg config, out io.Writer) error {
 	cats := make([]string, cfg.budgets)
 	for i := range cats {
 		cats[i] = fmt.Sprintf("category-%02d", i+1)
-		if err := svc.SetBudget(ctx, cfg.userID, ledger.Budget{Category: cats[i], Limit: 1e9}); err != nil {
+		rctx, cancel := withTimeout(ctx, cfg)
+		err := svc.SetBudget(rctx, cfg.userID, ledger.Budget{Category: cats[i], Limit: 1e9})
+		cancel()
+		if err != nil {
 			return fmt.Errorf("бюджет %s: %w", cats[i], err)
 		}
 	}
@@ -150,7 +175,9 @@ func seed(ctx context.Context, svc ledger.Service, cfg config, out io.Writer) er
 	// Импорт принимает не больше MaxImportItems трат за вызов, поэтому идём пачками.
 	for lo := 0; lo < len(txs); lo += ledger.MaxImportItems {
 		batch := txs[lo:min(lo+ledger.MaxImportItems, len(txs))]
-		sum, err := svc.ImportTransactions(ctx, cfg.userID, batch, ledger.DefaultImportWorkers)
+		rctx, cancel := withTimeout(ctx, cfg)
+		sum, err := svc.ImportTransactions(rctx, cfg.userID, batch, ledger.DefaultImportWorkers)
+		cancel()
 		if err != nil {
 			return fmt.Errorf("импорт трат: %w", err)
 		}
@@ -165,6 +192,8 @@ func seed(ctx context.Context, svc ledger.Service, cfg config, out io.Writer) er
 
 // call - один запрос выбранного метода.
 func call(ctx context.Context, svc ledger.Service, cfg config) error {
+	ctx, cancel := withTimeout(ctx, cfg)
+	defer cancel()
 	if cfg.method == methodReport {
 		_, err := svc.GetReportSummary(ctx, cfg.userID, cfg.from, cfg.to)
 		return err
@@ -251,11 +280,6 @@ func report(out io.Writer, cfg config, lat []time.Duration, errs int64, elapsed 
 		ms((total / time.Duration(len(s))).Seconds()), ms(percentile(s, 0.5).Seconds()),
 		ms(percentile(s, 0.95).Seconds()), ms(percentile(s, 0.99).Seconds()))
 
-	if cfg.method == methodBudgets {
-		fmt.Fprintln(out, "\nListBudgets идёт мимо кеша (кеш бюджетов убран, замер - в README и коммите c097c33): гистограмм и счётчиков кеша у него нет, выше только клиентские задержки")
-		return
-	}
-
 	cacheName := cfg.method
 	cache := map[string]string{"cache": cacheName}
 	counts := map[string]float64{}
@@ -294,6 +318,9 @@ func report(out io.Writer, cfg config, lat []time.Duration, errs int64, elapsed 
 	}
 	if src := hs["source (расчёт из базы)"]; src.count > 0 {
 		fmt.Fprintf(out, "source, среднее %s мс\n", ms(src.mean()))
+	}
+	if cfg.method == methodBudgets && counts["hit"]+counts["miss"]+counts["error"]+counts["bypass"] == 0 {
+		fmt.Fprintln(out, "\nкеш бюджетов выключен (ledger запущен без LEDGER_CACHE_BUDGETS=on): чтения кеша не было, выше только клиентские задержки и source отсутствует; это путь из базы без кеша")
 	}
 	fmt.Fprintln(out, "\nотношение для решения: среднее(ревизия + GET) из прогона с тёплым кешем / среднее(source) из прогона с остановленным Redis")
 }
