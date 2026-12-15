@@ -48,8 +48,11 @@ services:
       REDIS_DB: ${REDIS_DB:-0}
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LEDGER_GRPC_ADDR: ":50051"
+      LEDGER_METRICS_ADDR: ":9090"
+      LOG_LEVEL: ${LEDGER_LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:${LEDGER_PORT:-50051}:50051"
+      - "127.0.0.1:${LEDGER_METRICS_PORT:-9090}:9090"
     depends_on:
       db:
         condition: service_healthy

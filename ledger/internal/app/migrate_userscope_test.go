@@ -126,3 +126,50 @@ func TestMigration00004AmountPositive(t *testing.T) {
 	require.NoError(t, insert("-5"), "откат вернул amount <> 0")
 	require.Error(t, insert("0"))
 }
+
+// TestMigration00005UserRevisions: таблица ревизий создаётся и удаляется, ревизия строго положительна.
+func TestMigration00005UserRevisions(t *testing.T) {
+	admin := testdb.Open(t)
+	ctx := context.Background()
+	name := fmt.Sprintf("ledger_revisions_%d", time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
+		t.Skipf("нельзя создать временную базу: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)
+	})
+	u, err := url.Parse(os.Getenv("LEDGER_TEST_DATABASE_URL"))
+	require.NoError(t, err)
+	u.Path = "/" + name
+
+	pool, err := db.Open(ctx, u.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+	provider, err := goose.NewProvider(goose.DialectPostgres, pool, migrations.FS, goose.WithDisableGlobalRegistry(true))
+	require.NoError(t, err)
+
+	hasTable := func() bool {
+		var n int
+		require.NoError(t, pool.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'user_revisions'`).Scan(&n))
+		return n == 1
+	}
+
+	_, err = provider.UpTo(ctx, 4)
+	require.NoError(t, err)
+	assert.False(t, hasTable(), "до 00005 таблицы ревизий нет")
+
+	_, err = provider.UpTo(ctx, 5)
+	require.NoError(t, err)
+	require.True(t, hasTable())
+	_, err = pool.ExecContext(ctx, `INSERT INTO user_revisions (user_id, revision) VALUES (1, 1)`)
+	require.NoError(t, err)
+	_, err = pool.ExecContext(ctx, `INSERT INTO user_revisions (user_id, revision) VALUES (2, 0)`)
+	require.Error(t, err, "CHECK revision > 0")
+	_, err = pool.ExecContext(ctx, `INSERT INTO user_revisions (user_id, revision) VALUES (1, 2)`)
+	require.Error(t, err, "user_id - первичный ключ")
+
+	_, err = provider.DownTo(ctx, 4)
+	require.NoError(t, err)
+	assert.False(t, hasTable(), "откат 00005 удаляет таблицу")
+}

@@ -1,7 +1,7 @@
 # Ledger
 
 Учёт транзакций и бюджетов по категориям - отдельный gRPC-сервис `ledger.v1.LedgerService` (`cmd/ledger`, порт 50051). Данные хранятся в PostgreSQL,
-отчёты и список бюджетов кешируются в Redis на 30 секунд. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
+отчёты и список бюджетов кешируются в Redis на 30 секунд (ключ содержит ревизию пользователя из PostgreSQL), метрики кеша отдаёт HTTP `GET /metrics`. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
 (`internal/grpcserver`, `internal/grpcconv`). Наружу модуль отдаёт публичные пакеты: корневой `ledger` (только контракт: интерфейс `Service`, типы, ошибки, `CheckValid`, `LoadBudgets`),
 сгенерированный код `api/ledgerv1` (сам контракт - [proto/ledger/v1/ledger.proto](../proto/ledger/v1/ledger.proto) в корне репозитория), gRPC-клиент `ledgerclient`, которым пользуется `gateway`,
 `ledgerapp` (фабрики с БД) и `ledgertest` (сервис в памяти для тестов). Фабрики вынесены из корневого пакета, чтобы gateway, импортирующий `ledger`, не получал транзитивно
@@ -11,7 +11,7 @@
 |-----------|------------|
 | `cmd/ledger` | gRPC-сервер: `ledger.v1.LedgerService`, `grpc.health.v1.Health`, reflection; `-migrate` применяет миграции до старта |
 | `cmd/healthcheck` | проверка `grpc.health.v1` для healthcheck контейнеров ledger и auth: код выхода 0 - `SERVING` |
-| `cmd/demo` | демо-программа ранних ДЗ: работает с PostgreSQL и Redis напрямую через `ledgerapp.New`, без gRPC; бюджеты загружает `ledger.LoadBudgets` из `budgets.json` |
+| `cmd/demo` | демо-программа ранних ДЗ: работает с PostgreSQL и Redis напрямую через `ledgerapp.New`, без gRPC, с уровнем логов `debug` по умолчанию (видны hit/miss); бюджеты загружает `ledger.LoadBudgets` из `budgets.json` |
 
 ## PostgreSQL и Redis
 
@@ -43,13 +43,13 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 ```
 
 Команды выполняются из корня репозитория (или `make migrate-up` / `make migrate-down`, они берут базу из `.env`). Миграции: `00001_create_budgets`, `00002_create_expenses`,
-`00003_user_scope` (колонка `user_id` в обеих таблицах, бюджет уникален по `(user_id, category)`) и `00004_amount_positive` (`amount > 0` вместо `amount <> 0`). Таблицы: `budgets` (`limit_amount > 0`) и `expenses`
-(`amount > 0`, индекс `expenses_user_category_date_idx` по `(user_id, category, date)`).
+`00003_user_scope` (колонка `user_id` в обеих таблицах, бюджет уникален по `(user_id, category)`) `00004_amount_positive` (`amount > 0` вместо `amount <> 0`) и `00005_user_revisions` (таблица ревизий пользователя для ключей кеша). Таблицы: `budgets` (`limit_amount > 0`), `expenses`
+(`amount > 0`, индекс `expenses_user_category_date_idx` по `(user_id, category, date)`) и `user_revisions` (`user_id` - первичный ключ, `revision > 0`; нет строки - ревизия 0).
 
 Те же файлы встроены в бинарь: `migrations/embed.go` (`//go:embed *.sql`, `var FS embed.FS`). Без goose CLI схему применяет
 `ledgerapp.Migrate(ctx)`: DSN берётся из того же окружения, что у `ledgerapp.New` (`DATABASE_URL` или `DB_*`), миграции применяет библиотека goose
 (`internal/app/migrate.go`: Provider API, диалект postgres, стандартная таблица `goose_db_version`, advisory-блокировка на время миграции).
-Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 4)` и ничего не меняет.
+Таблица версий общая с goose CLI, поэтому `Migrate` идемпотентна: на мигрированной базе пишет `migrations: database is up to date (version 5)` и ничего не меняет.
 `ledgerapp.New` миграции не запускает. Сервер `cmd/ledger` с флагом `-migrate` вызывает `ledgerapp.Migrate` до того, как начать слушать порт (так стартует ledger в compose);
 без флага схема должна быть уже применена.
 
@@ -58,6 +58,8 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 | Переменная       | По умолчанию | Описание                                                       |
 |------------------|--------------|----------------------------------------------------------------|
 | `LEDGER_GRPC_ADDR` | `:50051`   | адрес gRPC-сервера `cmd/ledger`                                |
+| `LEDGER_METRICS_ADDR` | `:9090` | адрес HTTP-сервера метрик (`GET /metrics`); пустая строка или `off` отключают, занятый порт - ошибка старта |
+| `LOG_LEVEL`      | `info`       | уровень сообщений кеша (`slog`): `debug`, `info`, `warn`, `error` (`cmd/ledger` и `cmd/demo`; в demo по умолчанию `debug`); строки `log.Printf` печатаются всегда; неверное значение - ошибка старта |
 | `DATABASE_URL`   | —            | полный DSN PostgreSQL, приоритетнее `DB_*`                     |
 | `DB_HOST`        | `localhost`  | хост PostgreSQL                                                |
 | `DB_PORT`        | `5432`       | порт PostgreSQL                                                |
@@ -79,9 +81,11 @@ go run ./cmd/ledger -migrate
 # ledger gRPC listening on 0.0.0.0:50051
 ```
 
-Сервер подключается к PostgreSQL и Redis (`ledgerapp.New`), регистрирует `LedgerService`, health (статус `SERVING` для `""` и для `ledger.v1.LedgerService`)
+Сервер подключается к PostgreSQL и Redis (`ledgerapp.Open`: сервис, закрытие и обработчик метрик), регистрирует `LedgerService`, health (статус `SERVING` для `""` и для `ledger.v1.LedgerService`)
 и reflection. Если не удалось подключиться к PostgreSQL, процесс завершается с ошибкой: проверьте `DATABASE_URL`. Недоступный Redis не мешает старту:
 в лог пишется `WARNING: Redis unavailable at startup, running without cache until it is back`, сервис работает без кеша, а клиент Redis подключится сам, когда сервер появится.
+Метрики кеша отдаёт отдельный HTTP-сервер (`ReadHeaderTimeout` 5 секунд, только `GET /metrics`): `curl 127.0.0.1:9090/metrics | grep ledger_cache`. При остановке он
+закрывается вместе с gRPC. Hit и miss кеша пишутся в лог на уровне Debug, ошибки - на Warn: для построчного лога запустите с `LOG_LEVEL=debug`.
 Лимиты gRPC-сообщений: приём до 16 MiB, отправка до 64 MiB; политика keepalive разрешает клиентам пинги не чаще раза в 5 секунд.
 SIGINT или SIGTERM: health переходит в `NOT_SERVING`, `GracefulStop` дожидается текущих вызовов (не дольше 10 секунд, затем `Stop`), закрываются
 соединения с базой и Redis, в лог пишется `ledger stopped`.
@@ -105,7 +109,7 @@ go run ./cmd/demo -seed budgets.json -demo
 - `-demo` — добавить несколько тестовых транзакций за текущий месяц (в пределах лимита, сверх лимита, без бюджета, невалидную).
 
 Демо показывает `CheckValid` на разных типах (без БД), печатает бюджеты, транзакции и отчёт за текущий месяц. Отчёт запрашивается дважды:
-в логе первый запрос даёт `cache miss`, второй — `cache hit`.
+в логе (демо включает уровень `debug`, `LOG_LEVEL` его переопределяет) первый запрос даёт `cache miss`, второй — `cache hit`.
 
 ## gRPC
 
@@ -133,7 +137,7 @@ go run ./cmd/demo -seed budgets.json -demo
 
 **Частичная сводка.** Ответ после дедлайна вызова до клиента не дойдёт, поэтому в запросе импорта есть мягкий дедлайн `soft_timeout_ms`. Сервер прерывает
 импорт по нему (или по отмене вызова) и возвращает обычный ответ: сводку обработанного, `interrupted = true` и `reason` (`deadline exceeded` или `canceled`).
-Принятые элементы остаются в базе, кеш отчётов сбрасывается.
+Принятые элементы остаются в базе, ревизия пользователя растёт (кеш отчётов для него устаревает).
 
 **Клиент** `ledgerclient.New(conn grpc.ClientConnInterface) ledger.Service` - та же абстракция поверх gRPC. Он восстанавливает доменные ошибки
 (`*ledger.ValidationError` с полем, `ledger.ErrBudgetExceeded`, `context.DeadlineExceeded`, `context.Canceled`), а `UNAVAILABLE` оборачивает
@@ -152,19 +156,38 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 
 ## Кеш
 
-| Ключ                              | Что хранит                 | TTL | Инвалидация                  |
-|-----------------------------------|----------------------------|-----|------------------------------|
-| `report:summary:<user>:<from>:<to>` | отчёт за интервал          | 30s | все `report:summary:<user>:*` этого пользователя (SCAN + DEL) после успешных `AddTransaction` и `SetBudget` и после импорта (JSON и CSV) с `Accepted > 0` |
-| `budgets:<user>`                  | список бюджетов            | 30s | `DEL` после успешного `SetBudget` |
+| Ключ                                      | Что хранит         | TTL | Как устаревает |
+|-------------------------------------------|--------------------|-----|----------------|
+| `report:summary:<user>:r<ревизия>:<from>:<to>` | отчёт за интервал | 30s | запись поднимает ревизию пользователя: следующее чтение берёт другой ключ |
+| `budgets:<user>:r<ревизия>`               | список бюджетов    | 30s | так же |
 
-Сброс отчётов пользователя делает `Cache.DeleteByPrefix(ctx, "report:summary:<user>:")`: в Redis это обход `SCAN` с `MATCH report:summary:<user>:*` (COUNT 100) и `DEL` найденных ключей после
-каждого шага, без `KEYS`, который блокирует Redis на всё время обхода; ключи других пользователей не затрагиваются. Данные к этому моменту уже записаны, поэтому сброс идёт и после отмены `ctx` запроса
-(контекст `context.WithoutCancel` с общим сроком 0.5 секунды: зависший Redis не задерживает ответ дольше): прерванный по таймауту импорт с принятыми элементами тоже сбрасывает кеш. Остаётся узкое окно: отчёт,
-начатый до записи и сохранённый после сброса, проживёт в кеше до конца TTL.
+**Ревизия пользователя** - счётчик в таблице `user_revisions` (`RevisionRepository`: `Bump` и `Get`; нет строки - 0). `SetBudget` (в `WithinTx`: `Upsert`, затем `Bump`),
+`AddTransaction` (после `Expenses.Add`) и импорт (через `AddTransaction`, ревизия растёт на число принятых) поднимают ее в той же транзакции, что и запись, последней операцией:
+блокировка строки ревизии держится только до коммита, порядок блокировок везде один (бюджет, затем ревизия). Отклонённая запись (бюджет превышен, ошибка валидации) ревизию не трогает.
+Если `Bump` не удался, транзакция откатывается, а ошибка возвращается как `*service.RevisionError` (`errors.Is(err, service.ErrRevisionBump)`); декоратор считает её в `ledger_cache_invalidation_errors_total`.
 
-Ошибки Redis только логируются, запрос выполняется напрямую через PostgreSQL. Если отчёта в кеше нет, он считается конкурентно:
-список категорий (`SELECT DISTINCT`), затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных запросов); подробности - в разделе
+Декоратор `NewCached(inner, cache, revisions, opts...)` читает ревизию до расчёта и строит ключ с ней. Запись Redis не трогает: в нём нет ни `DEL`, ни `SCAN`.
+Это сделано вместо прежнего сброса `SCAN MATCH report:summary:<user>:*` + `DEL`: `SCAN` идёт по всему keyspace однопоточного Redis, на большой базе не укладывался в срок, оставлял часть
+отчётов до TTL, не защищал от запоздавшего `SET` (он оставлял старый отчёт на 30 секунд) и в Redis Cluster обошёл бы один узел. С ревизией читатель, взявший ревизию N, пишет результат
+под ключом `rN`; запись коммитит N+1, и все реплики сразу читают другой ключ, а запоздавший `SET` под `rN` никто не прочитает (истечёт по TTL). Только одноключевые `GET` и `SET`,
+поэтому схема работает на нескольких репликах ledger и в Redis Cluster. Цена - один запрос к PostgreSQL по первичному ключу на каждое чтение и несколько ревизий одного отчёта в Redis
+не дольше 30 секунд. Если ревизию прочитать не удалось, ответ идёт из PostgreSQL без кеша (`ledger_cache_revision_read_errors_total`).
+
+**Ошибки Redis и пауза.** Ошибки Redis только логируются (Warn) и считаются, запрос выполняется напрямую через PostgreSQL. После ошибки сети или таймаута при `GET` или `SET` кеш не используется
+`cachePause` = 2 секунды (простой breaker): чтение и запись не пробуются (`bypass` в метриках), запросы не ждут таймаут Redis. Состояние локально для процесса, время берётся из часов, которые
+подменяет `WithClock` в тестах. Ошибка декодирования значения и отмена контекста клиентом паузу не открывают; предупреждение о паузе пишется один раз. Если отчёта в кеше нет,
+он считается конкурентно: список категорий (`SELECT DISTINCT`), затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных запросов); подробности - в разделе
 [Отчёт](#отчёт). Отменённый расчёт (таймаут, отключение клиента) в кеш не пишется.
+
+**Метрики** (`internal/metrics`, `prometheus/client_golang`, собственный `Registry` с Go- и process-коллекторами; `service` их не импортирует, а зависит от интерфейса `CacheMetrics`,
+по умолчанию пустого; это проверяет `arch_test.go`). Все серии инициализированы нулями:
+
+| Метрика | Значения |
+|---------|----------|
+| `ledger_cache_reads_total{cache,result}` | `cache` - `report` или `budgets`; `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
+| `ledger_cache_writes_total{cache,result}` | `ok`, `error`, `bypass` (запись не пробовали после неудачного чтения или из-за паузы) |
+| `ledger_cache_invalidation_errors_total` | не удалось поднять ревизию, запись откатана |
+| `ledger_cache_revision_read_errors_total` | не удалось прочитать ревизию, ответ без кеша |
 
 ## Слои и зависимости
 
@@ -191,7 +214,7 @@ gateway ──> ledgerclient ──> api/ledgerv1 (proto)  ── gRPC ──>  
   и `SumByCategoryBetween` (сумма категории за интервал). `TotalsByCategory` (один запрос с `GROUP BY`) остаётся в контракте и служит эталоном в тестах отчёта.
 - `internal/repository/pg` и `internal/repository/memory` реализуют интерфейсы domain. В pg только SQL, бизнес-логики там нет. Они не знают про сервис и фабрику.
 - `internal/service` - вся бизнес-логика. Знает только интерфейсы domain: ни `database/sql`, ни pgx, ни Redis, ни конкретные репозитории.
-- `internal/app` - единственное место, где собирают всё вместе и знают про `internal/db` и `internal/cache`.
+- `internal/app` - единственное место, где собирают всё вместе и знают про `internal/db`, `internal/cache` и `internal/metrics`; prometheus не попадает ни в `service`, ни в публичный контракт.
 - Корневой пакет `ledger` зависит только от `domain` и `service` (без `app`, БД и Redis); `ledgerapp` зависит от `app` и корневого пакета.
 - Транспорт: `internal/grpcserver` и `internal/grpcconv` не знают про хранилище и `app` (работают с `ledger.Service` и domain),
   `ledgerclient` не знает про хранилище, `app`, `service` и сервер, `api/ledgerv1` не импортирует пакеты модуля; domain, service и корневой пакет не знают про gRPC.
@@ -234,6 +257,7 @@ var ErrBudgetExceeded error
 
 // пакет ledgerapp: фабрики с БД и Redis (их импортируют только исполняемые команды ledger и тесты)
 func ledgerapp.New(ctx context.Context) (ledger.Service, func() error, error) // PostgreSQL + Redis
+func ledgerapp.Open(ctx context.Context) (*ledgerapp.App, error)               // то же + MetricsHandler (http.Handler для /metrics)
 func ledgerapp.Migrate(ctx context.Context) error                            // встроенные миграции goose, DSN из DATABASE_URL / DB_*
 func ledgerapp.NewInMemory() ledger.Service                                  // репозитории в памяти, без кеша (то же в ledgertest.NewInMemory())
 ```
@@ -282,12 +306,12 @@ func ledgerapp.NewInMemory() ledger.Service                                  // 
 
 `ledgerapp.New(ctx)` читает окружение (`DATABASE_URL` или `DB_*`, `REDIS_*`), подключается к PostgreSQL (`ctx` доходит до `Ping`) и пишет в лог `connected to PostgreSQL (...)`.
 Redis проверяется `Ping` с коротким таймаутом, но его недоступность не ошибка: пишется предупреждение, сервис работает без кеша, клиент подключится сам. Фабрика возвращает
-`(Service, closeFn, error)`; сервис собран как `service.NewCached(service.New(repos, txManager), redis)`. При ошибке (например, PostgreSQL недоступен) возвращается `nil, nil, err`,
+`(Service, closeFn, error)` (`ledgerapp.Open` - ещё и `MetricsHandler`); сервис собран как `service.NewCached(service.New(repos, txManager), redis, repos.Revisions, service.WithMetrics(m))`. При ошибке (например, PostgreSQL недоступен) возвращается `nil, nil, err`,
 а уже открытые соединения закрываются. `closeFn` закрывает Redis и пул PostgreSQL, повторный вызов безопасен. Миграции фабрика не запускает: схема применяется отдельно
 (`goose up` или `ledgerapp.Migrate`).
 
 Клиент Redis (`internal/cache`): `DialTimeout`, `ReadTimeout`, `WriteTimeout` и `PoolTimeout` по 250 мс, без повторов (`MaxRetries` -1), `ContextTimeoutEnabled`. Чтение и запись кеша
-в запросе ограничены 300 мс, сброс кеша после коммита - не дольше 0.5 с, ошибки кеша только логируются и успешную запись в ошибку не превращают.
+в запросе ограничены 300 мс, после ошибки кеш отключается на 2 секунды, ошибки кеша только логируются и считаются в метриках и успешную запись в ошибку не превращают. Запись Redis не использует, поэтому её сброс кеша ничем не ограничивается.
 
 ### Атомарность проверки лимита
 
@@ -325,7 +349,7 @@ Redis проверяется `Ping` с коротким таймаутом, но
 К возврату из метода не остаётся ни одной горутины. Отказ одного элемента (валидация, `ErrBudgetExceeded`, ошибка хранилища) попадает в `Errors` и не останавливает остальных,
 пакет целиком не откатывается. Если `ctx` отменён или истёк до обработки всех элементов, возвращаются частичная сводка и ошибка, оборачивающая `ctx.Err()`
 (`errors.Is(err, context.DeadlineExceeded)` работает). Необработанные и прерванные отменой элементы не входят ни в `Accepted`, ни в `Rejected`; элемент, успевший закоммититься, считается принятым.
-Если принята хотя бы одна транзакция (и при частичной сводке с ошибкой `ctx`), кеш-декоратор сбрасывает кеш отчётов, как после `AddTransaction`.
+Если принята хотя бы одна транзакция (и при частичной сводке с ошибкой `ctx`), каждая принятая транзакция уже подняла ревизию пользователя (как `AddTransaction`), поэтому следующий отчёт считается заново.
 
 ### CSV
 
@@ -361,7 +385,7 @@ Gateway передаёт во все методы сервиса контекс�
 `QueryRowContext`, `ExecContext` и `BeginTx`; тест `TestNoNonContextDBCalls` в `arch_test.go` не даёт добавить вызов без `ctx`. pgx при отмене
 закрывает соединение и шлёт PostgreSQL запрос отмены (`CancelRequest`), поэтому запущенный запрос прерывается, а не ждёт блокировку:
 это проверяет `TestReportQueriesCancelMidQuery` (запрос ждёт `LOCK TABLE`, после дедлайна в `pg_stat_activity` его нет). Отмена в середине транзакции откатывает её,
-блокировка снимается. Ошибки Redis, в том числе из-за отменённого контекста, только логируются; декоратор кеша передаёт `ctx` и в Redis, и во внутренний сервис.
+блокировка снимается. Ошибки Redis, в том числе из-за отменённого контекста, только логируются (отмена клиентом паузу кеша не открывает); декоратор кеша передаёт `ctx` и в Redis, и во внутренний сервис.
 
 ## Валидация
 
@@ -399,7 +423,7 @@ gRPC: `internal/grpcserver` тестируется на `bufconn` с fake-сер
 
 Юнит-тесты сервиса работают на `internal/repository/memory` и spy-обёртке, репозитории memory и pg проходят один и тот же контракт-тест
 (`internal/repository/repotest`). Интеграционные тесты `internal/repository/pg` и `internal/app` пропускаются, пока не задана `LEDGER_TEST_DATABASE_URL`.
-Перед каждым тестом они выполняют `TRUNCATE budgets, expenses RESTART IDENTITY`, поэтому нужна отдельная база с применёнными миграциями.
+Перед каждым тестом они выполняют `TRUNCATE budgets, expenses, user_revisions RESTART IDENTITY`, поэтому нужна отдельная база с применёнными миграциями.
 БД-пакеты берут advisory-блокировку на весь прогон (`internal/testdb`) и идут по очереди; Redis в `app` заменён `miniredis`:
 
 ```sh
@@ -409,8 +433,13 @@ LEDGER_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/ledger_tes
 ```
 
 CSV: `domain/csv_test.go` (формат, BOM, заголовок, пустые строки, номера строк, ошибки файла, лимит, round-trip) и `service/csv_test.go`
-(сводка с ошибками разбора, валидации и бюджета по номерам строк, отмена с частичной сводкой). Сброс кеша: `service/cached_invalidate_test.go` на спай-кеше,
-`cache/cache_test.go` на miniredis (хук go-redis проверяет, что вызывается `SCAN`, а не `KEYS`), `app` - на PostgreSQL и miniredis.
+(сводка с ошибками разбора, валидации и бюджета по номерам строк, отмена с частичной сводкой). Кеш и ревизии: `service/cached_invalidate_test.go` (запись поднимает ревизию и не обращается к Redis, гонка запоздавшего `SET`, две реплики на общем miniredis, ошибки чтения и увеличения ревизии),
+`service/cached_pause_test.go` (пауза после ошибки на подменённых часах, метрики), `service/revision_test.go`, контракт `RevisionRepository` в `repotest` (memory и pg),
+`cache/cache_test.go` на miniredis, `app` - на PostgreSQL и miniredis, `internal/metrics` (счётчики через `prometheus/testutil`), `cmd/ledger` (`/metrics`, `LEDGER_METRICS_ADDR`, `LOG_LEVEL`).
+
+Тесты на настоящем Redis (`cache/cache_redis_test.go`, `service` - `TestCachedRealRedisPausedServer`) пропускаются без `LEDGER_TEST_REDIS_ADDR`: проверяют `GET`/`SET`/TTL и `CLIENT PAUSE`
+(клиент возвращает ошибку не дольше 300 мс, декоратор отвечает из PostgreSQL и открывает паузу). Из-за `CLIENT PAUSE` пакеты берут общий файловый замок (`internal/redistest`) и работают в базе 14:
+`LEDGER_TEST_REDIS_ADDR=127.0.0.1:6379 go test ./internal/cache ./internal/service`.
 Миграции: `app/migrate_test.go` проверяет идемпотентность на тестовой базе и применяет миграции к временной пустой базе (`CREATE DATABASE`, после теста `DROP`).
 
 Импорт: `service/import_test.go` проверяет успешный путь, отказы, сортировку ошибок, лимит бюджета при 8 параллельных воркерах (повтор 20 раз), отмену посреди импорта
@@ -418,5 +447,5 @@ CSV: `domain/csv_test.go` (формат, BOM, заголовок, пустые �
 Под `-race` в docker: `docker run --rm -v "$PWD/..:/src" -w /src/ledger -e CGO_ENABLED=1 golang:1.26 go test -race ./...`.
 
 Изоляция пользователей и помесячный бюджет: `service/isolation_test.go`, `grpcserver/isolation_test.go`, общий для memory и pg контракт-тест `repotest` (`monthly.go`: трата в октябре не блокирует ноябрь,
-отчёт за месяц и квартал, граничные даты, конкурентное добавление не превышает лимит месяца), тест миграции `00003` (`app/migrate_userscope_test.go`). Устойчивость: `cache/cache_test.go` и
-`service/cached_test.go` (недоступный Redis не задерживает запись и не превращает её в ошибку), `grpcserver/serve_test.go` (лимиты сообщений). Формат CSV выписок - `domain/csv_test.go`.
+отчёт за месяц и квартал, граничные даты, конкурентное добавление не превышает лимит месяца), тесты миграций `00003` и `00005` (`app/migrate_userscope_test.go`, `TestMigration00005UserRevisions`). Устойчивость: `cache/cache_test.go` и
+`service/cached_test.go` (недоступный Redis не задерживает запись, а запись Redis не использует), `grpcserver/serve_test.go` (лимиты сообщений). Формат CSV выписок - `domain/csv_test.go`.

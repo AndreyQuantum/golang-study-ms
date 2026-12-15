@@ -1,5 +1,6 @@
 // Команда demo - демо-программа из ранних ДЗ: показывает CheckValid, загружает бюджеты из JSON (-seed), добавляет
 // примеры транзакций (-demo) и печатает бюджеты, транзакции и отчёт (дважды: cache miss, затем cache hit).
+// Уровень логов - LOG_LEVEL (debug|info|warn|error); по умолчанию debug, чтобы hit/miss были видны.
 // Работает с PostgreSQL и Redis напрямую через ledgerapp.New, без gRPC; сам сервис ledger - команда cmd/ledger.
 //
 //	go run ./cmd/demo -demo   (по умолчанию загружает budgets.json из текущей папки; -seed "" отключает)
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/loglevel"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
 )
 
@@ -26,6 +28,15 @@ func main() {
 	user := flag.Int64("user", defaultDemoUserID, "user id, on whose behalf the demo works (default is far from ids of registered users)")
 	flag.Parse()
 	demoUserID = *user
+
+	// hit/miss кеша пишутся на уровне Debug: демо показывает их по умолчанию, LOG_LEVEL переопределяет уровень.
+	level := os.Getenv("LOG_LEVEL")
+	if level == "" {
+		level = "debug"
+	}
+	if _, err := loglevel.Apply(level); err != nil {
+		log.Fatalf("demo: %v", err)
+	}
 
 	fmt.Println("Ledger service started")
 	demoCheckValid()

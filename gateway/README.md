@@ -244,7 +244,7 @@ curl -o transactions.csv http://localhost:8080/api/transactions/export.csv -H "A
 curl http://localhost:8080/swagger/openapi.yaml
 ```
 
-Второй запрос отчёта подряд берётся из Redis: в логе ledger видно `cache miss report:summary:...`, затем `cache hit report:summary:...`. Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger сбрасывает ключи отчётов этого пользователя (`report:summary:<user>:*`), и следующий запрос снова считается.
+Второй запрос отчёта подряд берётся из Redis: ledger считает miss, затем hit (счётчики `ledger_cache_reads_total` в `curl 127.0.0.1:9090/metrics`; при `LEDGER_LOG_LEVEL=debug` в логе ledger видно `cache miss key=report:summary:...`, затем `cache hit key=report:summary:...`). Отчёт кешируется на 30 секунд; после добавления транзакций (одиночных и пакетом), импорта и `SetBudget` ledger поднимает ревизию пользователя, которая входит в ключ (`report:summary:<user>:r<ревизия>:...`), поэтому следующий запрос берёт другой ключ и снова считается. Gateway про кеш ничего не знает.
 
 ## Тесты
 

@@ -7,29 +7,50 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"sync"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/cache"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/db"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/metrics"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/repository/pg"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/service"
 )
 
-// New подключается к PostgreSQL и Redis (настройки из окружения), проверяет соединение с PostgreSQL через ctx
-// и возвращает сервис и функцию закрытия ресурсов. Недоступный Redis не ошибка: предупреждение в лог и работа без кеша. Миграции не запускаются: схема должна быть применена (goose up).
-// При ошибке возвращает nil, nil, err и закрывает всё, что успело открыться.
+// App - собранный сервис ledger: сам сервис, обработчик метрик и закрытие ресурсов.
+type App struct {
+	Service service.Service
+	// MetricsHandler отдаёт метрики кеша в формате Prometheus (GET /metrics). Его поднимает вызывающий код.
+	MetricsHandler http.Handler
+	// Close закрывает соединения; повторный вызов безопасен.
+	Close func() error
+}
+
+// New подключается к PostgreSQL и Redis, как Open, но возвращает только сервис и функцию закрытия.
 func New(ctx context.Context) (service.Service, func() error, error) {
+	a, err := Open(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return a.Service, a.Close, nil
+}
+
+// Open подключается к PostgreSQL и Redis (настройки из окружения), проверяет соединение с PostgreSQL через ctx
+// и возвращает сервис с кешем на ревизиях пользователя и метриками. Недоступный Redis не ошибка: предупреждение в лог
+// и работа без кеша. Миграции не запускаются: схема должна быть применена (goose up).
+// При ошибке возвращает nil, err и закрывает всё, что успело открыться.
+func Open(ctx context.Context) (*App, error) {
 	dsn := db.DSNFromEnv()
 	pool, err := db.Open(ctx, dsn)
 	if err != nil {
-		return nil, nil, fmt.Errorf("connect to PostgreSQL: %w", err)
+		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
 	log.Printf("connected to PostgreSQL (%s)", db.Redact(dsn))
 
 	cfg, err := cache.ConfigFromEnv()
 	if err != nil {
 		_ = pool.Close()
-		return nil, nil, fmt.Errorf("redis config: %w", err)
+		return nil, fmt.Errorf("redis config: %w", err)
 	}
 	// Redis - только кеш: без него сервис работает с базой, а клиент сам подключится, когда Redis появится.
 	c := cache.New(cfg)
@@ -40,7 +61,9 @@ func New(ctx context.Context) (service.Service, func() error, error) {
 	}
 
 	st := pg.New(pool)
-	svc := service.NewCached(service.New(st.Repos(), st), c)
+	repos := st.Repos()
+	m := metrics.New()
+	svc := service.NewCached(service.New(repos, st), c, repos.Revisions, service.WithMetrics(m))
 
 	var once sync.Once
 	closeFn := func() error {
@@ -50,5 +73,5 @@ func New(ctx context.Context) (service.Service, func() error, error) {
 		})
 		return err
 	}
-	return svc, closeFn, nil
+	return &App{Service: svc, MetricsHandler: m.Handler(), Close: closeFn}, nil
 }

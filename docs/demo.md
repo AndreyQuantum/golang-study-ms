@@ -192,17 +192,35 @@ curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30
 
 ### Кеш отчёта
 
-Повторите запрос отчёта в течение 30 секунд и посмотрите логи ledger:
+Повторите запрос отчёта в течение 30 секунд и посмотрите счётчики кеша ledger (метрики - на `127.0.0.1:9090`):
 
 ```sh
 curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
-docker compose logs ledger | grep cache
-# ... cache miss report:summary:1:2025-09-01:2025-09-30
-# ... cache hit report:summary:1:2025-09-01:2025-09-30
+curl -s 127.0.0.1:9090/metrics | grep 'ledger_cache_reads_total{cache="report"'
+# ledger_cache_reads_total{cache="report",result="hit"} 1
+# ledger_cache_reads_total{cache="report",result="miss"} 1
 ```
 
-Первый запрос считается в PostgreSQL (`cache miss`), повторный отдаётся из Redis (`cache hit`). Построение отчёта в таблице - такой же запрос,
-поэтому его повтор тоже даёт `cache hit`. Кеш сбрасывается после добавления трат, импорта с принятыми строками и изменения бюджета.
+Первый запрос считается в PostgreSQL (miss), повторный отдаётся из Redis (hit). Построение отчёта в таблице - такой же запрос,
+поэтому его повтор тоже даёт hit. Кеш сбрасывается после добавления трат, импорта с принятыми строками и изменения бюджета: запись поднимает ревизию пользователя,
+и следующий запрос берёт другой ключ (`report:summary:<user>:r<ревизия>:...`), удалять ключи не нужно.
+
+Hit и miss построчно пишутся в лог на уровне Debug. Пересоздайте ledger с `LEDGER_LOG_LEVEL=debug` (контейнер создаётся заново: прежний лог и счётчики `/metrics` обнуляются), затем сделайте те же два запроса отчёта и только после этого смотрите лог:
+
+```sh
+LEDGER_LOG_LEVEL=debug docker compose up -d --wait ledger   # ждёт, пока ledger станет healthy
+curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
+curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
+docker compose logs ledger | grep cache
+# ... cache miss key=report:summary:1:r<ревизия>:2025-09-01:2025-09-30
+# ... cache hit key=report:summary:1:r<ревизия>:2025-09-01:2025-09-30
+```
+
+`<ревизия>` - счётчик пользователя из таблицы `user_revisions`: каждая принятая транзакция (в том числе строка импорта) и каждый `SetBudget` поднимают его на единицу, поэтому к этому шагу он уже заметно больше нуля. Точное значение:
+
+```sh
+docker compose exec -T db psql -U postgres cashapp -Atc "select revision from user_revisions where user_id = 1"
+```
 
 ## 5. Экспорт CSV
 
@@ -245,7 +263,7 @@ curl -i -X POST http://localhost:8080/api/transactions \
 В таблице то же самое видно, если добавить на лист «Транзакции» строку `2025-09-30 | еда | 600 | продукты` и снова выбрать «Отправить транзакции»:
 у новой строки «Статус» = «превышен бюджет категории», а уже отправленные строки (со статусом `OK`) повторно не уходят.
 
-Необязательно, после всех шагов выше (данные изменятся): трата, которая укладывается в лимит, принимается и сбрасывает кеш отчёта:
+Необязательно, после всех шагов выше (данные изменятся): трата, которая укладывается в лимит, принимается и поднимает ревизию пользователя, поэтому кеш отчёта сбрасывается:
 
 ```sh
 curl -s -X POST http://localhost:8080/api/transactions \
@@ -254,7 +272,7 @@ curl -s -X POST http://localhost:8080/api/transactions \
 # 201 {"id":23,"amount":500,"category":"еда","description":"продукты","date":"2025-09-30"}
 
 curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN"
-# total 76191.25, еда: total 17961, percent_of_budget 99.78; в логе ledger снова cache miss
+# total 76191.25, еда: total 17961, percent_of_budget 99.78; счётчик miss в /metrics снова вырос (в логе при debug - cache miss с ключом report:summary:1:r<ревизия+1>:..., ревизия на единицу больше прежней)
 ```
 
 ## 7. Помесячный лимит, банковская выписка и изоляция пользователей

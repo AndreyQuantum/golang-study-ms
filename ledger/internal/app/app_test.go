@@ -6,7 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -29,7 +33,10 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	// hit/miss кеша пишутся slog на уровне Debug: включаем его на время теста
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old); log.SetOutput(os.Stderr) })
 	return &buf
 }
 
@@ -348,14 +355,23 @@ func TestReportWithBudgetsOverPg(t *testing.T) {
 		{"category":"кино","total":0,"budget":100,"percent_of_budget":0}]}`, string(raw))
 }
 
-func TestReportCacheInvalidatedOverPg(t *testing.T) {
-	_, mr := integrationEnv(t)
+// TestReportCacheRevisionOverPg: запись поднимает ревизию в PostgreSQL, и следующее чтение идёт по новому ключу.
+// Redis при записи не трогается: старые ключи остаются до TTL, но их никто не читает.
+func TestReportCacheRevisionOverPg(t *testing.T) {
+	pool, mr := integrationEnv(t)
 	buf := captureLog(t)
 	svc, closeFn, err := New(context.Background())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = closeFn() })
 	ctx := context.Background()
-	key := "report:summary:1:2026-10-01:2026-10-01"
+
+	revision := func() int {
+		var rev int
+		err := pool.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM user_revisions WHERE user_id = $1`, testUser).Scan(&rev)
+		require.NoError(t, err)
+		return rev
+	}
+	keyAt := func(rev int) string { return fmt.Sprintf("report:summary:1:r%d:2026-10-01:2026-10-01", rev) }
 
 	writes := []struct {
 		name string
@@ -382,12 +398,13 @@ func TestReportCacheInvalidatedOverPg(t *testing.T) {
 		t.Run(w.name, func(t *testing.T) {
 			_, err := svc.GetReportSummary(ctx, testUser, testDate, testDate)
 			require.NoError(t, err)
-			require.True(t, mr.Exists(key), "отчёт закеширован")
-			require.NoError(t, mr.Set("budgets:keep", "1"))
+			before := revision()
+			require.True(t, mr.Exists(keyAt(before)), "отчёт закеширован под текущей ревизией")
 
 			require.NoError(t, w.op())
-			assert.False(t, mr.Exists(key), "запись сбрасывает кеш отчёта")
-			assert.True(t, mr.Exists("budgets:keep"))
+			assert.Greater(t, revision(), before, "запись поднимает ревизию в БД")
+			assert.True(t, mr.Exists(keyAt(before)), "старый ключ не удаляется: Redis при записи не трогается")
+			assert.False(t, mr.Exists(keyAt(revision())), "по новой ревизии отчёта в кеше ещё нет")
 
 			if w.name != "set budget" {
 				want++
@@ -397,8 +414,33 @@ func TestReportCacheInvalidatedOverPg(t *testing.T) {
 			assert.Equal(t, want, got.Total)
 		})
 	}
-	assert.Equal(t, len(writes)+1, strings.Count(buf.String(), "cache miss "+key))
+	assert.Equal(t, len(writes)+1, strings.Count(buf.String(), `msg="cache miss"`))
 }
 
 // testUser - пользователь, от имени которого тесты вызывают сервис.
 const testUser int64 = 1
+
+// TestOpenExposesMetrics: Open отдаёт обработчик метрик, и счётчики кеша растут по ходу запросов.
+func TestOpenExposesMetrics(t *testing.T) {
+	integrationEnv(t)
+	captureLog(t)
+	a, err := Open(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Close() })
+	ctx := context.Background()
+
+	_, err = a.Service.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: testDate})
+	require.NoError(t, err)
+	for range 2 {
+		_, err = a.Service.GetReportSummary(ctx, testUser, testDate, testDate)
+		require.NoError(t, err)
+	}
+
+	rec := httptest.NewRecorder()
+	a.MetricsHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	assert.Contains(t, body, `ledger_cache_reads_total{cache="report",result="miss"} 1`)
+	assert.Contains(t, body, `ledger_cache_reads_total{cache="report",result="hit"} 1`)
+	assert.Contains(t, body, `ledger_cache_writes_total{cache="report",result="ok"} 1`)
+	assert.Contains(t, body, "ledger_cache_invalidation_errors_total 0")
+}

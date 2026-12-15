@@ -32,10 +32,11 @@ func newRepos(t *testing.T) (domain.Repos, domain.TxManager) {
 	return s.Repos(), s
 }
 
-func TestBudgetRepository(t *testing.T)  { repotest.RunBudgetSuite(t, newRepos) }
-func TestExpenseRepository(t *testing.T) { repotest.RunExpenseSuite(t, newRepos) }
-func TestTxManager(t *testing.T)         { repotest.RunTxSuite(t, newRepos) }
-func TestIsolation(t *testing.T)         { repotest.RunIsolationSuite(t, newRepos) }
+func TestBudgetRepository(t *testing.T)   { repotest.RunBudgetSuite(t, newRepos) }
+func TestExpenseRepository(t *testing.T)  { repotest.RunExpenseSuite(t, newRepos) }
+func TestRevisionRepository(t *testing.T) { repotest.RunRevisionSuite(t, newRepos) }
+func TestTxManager(t *testing.T)          { repotest.RunTxSuite(t, newRepos) }
+func TestIsolation(t *testing.T)          { repotest.RunIsolationSuite(t, newRepos) }
 
 func TestWithinTxRollbackOnError(t *testing.T) {
 	s, _ := newStore(t)
@@ -51,6 +52,22 @@ func TestWithinTxRollbackOnError(t *testing.T) {
 	list, err := s.Repos().Expenses.List(ctx, 1)
 	require.NoError(t, err)
 	assert.Empty(t, list)
+}
+
+// TestRevisionBumpRolledBack: Bump откатывается вместе с транзакцией, поэтому ревизия не растёт при неудачной записи.
+func TestRevisionBumpRolledBack(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+
+	err := s.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
+		require.NoError(t, r.Revisions.Bump(ctx, 1))
+		return domain.ErrBudgetExceeded
+	})
+	assert.ErrorIs(t, err, domain.ErrBudgetExceeded)
+
+	rev, err := s.Repos().Revisions.Get(ctx, 1)
+	require.NoError(t, err)
+	assert.Zero(t, rev)
 }
 
 func TestGetByCategoryForUpdateBlocksSecondTx(t *testing.T) {
