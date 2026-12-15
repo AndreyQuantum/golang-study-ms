@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -121,11 +120,13 @@ func TestCacheClientCancelDoesNotOpenPause(t *testing.T) {
 	cancel()
 	_, _ = svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	assert.Equal(t, 1, cc.gets)
+	assert.Zero(t, f.m.read(CacheReport, ReadError), "отмена клиентом не ошибка Redis")
+	assert.Equal(t, 1, f.m.read(CacheReport, ReadBypass), "отменённое чтение - bypass")
 
 	_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, 2, cc.gets, "кеш снова пробуется: пауза не открывалась")
-	assert.Zero(t, f.m.read(CacheReport, ReadBypass))
+	assert.Equal(t, 1, f.m.read(CacheReport, ReadBypass), "второй запрос не в паузе: bypass только от отменённого первого")
 }
 
 // Ошибка разбора значения - промах, а не сбой Redis: пауза не открывается.
@@ -168,15 +169,11 @@ func TestCachedRealRedisPausedServer(t *testing.T) {
 	const db = redistest.DB
 	c := cache.New(cache.Config{Addr: addr, DB: db})
 	t.Cleanup(func() { _ = c.Close() })
-	admin := redis.NewClient(&redis.Options{Addr: addr, DB: db})
-	t.Cleanup(func() { _ = admin.Close() })
+	admin := redistest.Admin(t, addr)
 	ctx := context.Background()
 	require.NoError(t, c.Ping(ctx))
 	require.NoError(t, admin.FlushDB(ctx).Err())
-	t.Cleanup(func() {
-		_ = admin.Do(context.Background(), "CLIENT", "UNPAUSE").Err()
-		_ = admin.FlushDB(context.Background()).Err()
-	})
+	t.Cleanup(func() { _ = admin.FlushDB(context.Background()).Err() }) // паузу тест дожидается сам (redistest.Pause)
 
 	m := newFakeMetrics()
 	stk := seededStack(t)
@@ -190,8 +187,7 @@ func TestCachedRealRedisPausedServer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, m.read(CacheReport, ReadHit))
 
-	require.NoError(t, admin.Do(ctx, "CLIENT", "PAUSE", "2500", "ALL").Err())
-	t.Cleanup(func() { _ = admin.Do(context.Background(), "CLIENT", "UNPAUSE").Err() })
+	redistest.Pause(t, admin, 2500*time.Millisecond)
 
 	// другой интервал: ключа нет, а Redis заморожен
 	start := time.Now()

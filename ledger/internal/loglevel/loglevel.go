@@ -1,7 +1,8 @@
 // Пакет loglevel разбирает переменную LOG_LEVEL для команд ledger и demo.
 //
 // Кеш пишет hit/miss через slog.Debug, а ошибки - через slog.Warn, поэтому уровень включается
-// slog.SetLogLoggerLevel: он действует и на обычный log.Printf, который проходит через slog.Default.
+// slog.SetLogLoggerLevel. Он управляет только вызовами slog (сообщения кеша); обычный log.Printf
+// («connected to PostgreSQL», «ledger gRPC listening» и другие) печатается всегда и уровнем не фильтруется.
 package loglevel
 
 import (

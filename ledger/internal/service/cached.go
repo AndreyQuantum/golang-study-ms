@@ -125,13 +125,13 @@ func budgetsKey(userID int64, rev int64) string {
 
 func (s *cached) SetBudget(ctx context.Context, userID int64, b domain.Budget) error {
 	err := s.Service.SetBudget(ctx, userID, b)
-	s.countRevisionError(err)
+	s.countRevisionError(ctx, err)
 	return err
 }
 
 func (s *cached) AddTransaction(ctx context.Context, userID int64, tx domain.Transaction) (domain.Transaction, error) {
 	saved, err := s.Service.AddTransaction(ctx, userID, tx)
-	s.countRevisionError(err)
+	s.countRevisionError(ctx, err)
 	if err != nil {
 		return domain.Transaction{}, err
 	}
@@ -140,13 +140,13 @@ func (s *cached) AddTransaction(ctx context.Context, userID int64, tx domain.Tra
 
 func (s *cached) ImportTransactions(ctx context.Context, userID int64, txs []domain.Transaction, workers int) (domain.ImportSummary, error) {
 	summary, err := s.Service.ImportTransactions(ctx, userID, txs, workers)
-	s.countImportRevisionErrors(summary, err)
+	s.countImportRevisionErrors(ctx, summary, err)
 	return summary, err
 }
 
 func (s *cached) ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error) {
 	summary, err := s.Service.ImportTransactionsCSV(ctx, userID, data, workers)
-	s.countImportRevisionErrors(summary, err)
+	s.countImportRevisionErrors(ctx, summary, err)
 	return summary, err
 }
 
@@ -156,19 +156,26 @@ func (s *cached) ExportTransactionsCSV(ctx context.Context, userID int64) ([]byt
 }
 
 // countRevisionError считает запись, не поднявшую ревизию: транзакция откатана, устаревшего кеша не остаётся.
-func (s *cached) countRevisionError(err error) {
-	if errors.Is(err, ErrRevisionBump) {
+// Отмена и дедлайн запроса клиента - не сбой хранилища: запись параллельных транзакций одного пользователя ждёт друг друга
+// на строке ревизии, и дедлайн gRPC как раз истекает внутри Bump. Такие ошибки метрику не загрязняют.
+func (s *cached) countRevisionError(ctx context.Context, err error) {
+	if errors.Is(err, ErrRevisionBump) && !clientGone(ctx, err) {
 		s.metrics.InvalidationError()
 		slog.Warn("cache revision bump failed, write rolled back", "err", err)
 	}
 }
 
 // countImportRevisionErrors считает каждую строку импорта, отклонённую из-за Bump (они лежат в сводке).
-func (s *cached) countImportRevisionErrors(summary domain.ImportSummary, err error) {
-	s.countRevisionError(err)
+func (s *cached) countImportRevisionErrors(ctx context.Context, summary domain.ImportSummary, err error) {
+	s.countRevisionError(ctx, err)
 	for _, e := range summary.Errors {
-		s.countRevisionError(e.Err)
+		s.countRevisionError(ctx, e.Err)
 	}
+}
+
+// clientGone: запрос отменён или истёк его дедлайн (сам ctx или причина в цепочке ошибок).
+func clientGone(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
@@ -267,12 +274,15 @@ func (s *cached) lookup(ctx context.Context, kind, key string, dst any) (found, 
 		s.metrics.Read(kind, ReadError)
 		slog.Warn("cache: decode error, treating as miss", "key", key, "err", err)
 		return false, true
+	case err != nil && ctx.Err() != nil:
+		// клиент отменил запрос или истёк его дедлайн: Redis тут ни при чём, ошибкой кеша это не считаем
+		s.metrics.Read(kind, ReadBypass)
+		slog.Debug("cache: read interrupted by request context", "key", key, "err", err)
+		return false, false
 	case err != nil:
 		s.metrics.Read(kind, ReadError)
 		slog.Warn("cache: read error, falling back to database", "key", key, "err", err)
-		if ctx.Err() == nil { // отмена запроса клиентом не означает, что Redis болен
-			s.openPause(key, err)
-		}
+		s.openPause(key, err)
 		return false, false
 	case found:
 		s.metrics.Read(kind, ReadHit)
@@ -298,14 +308,22 @@ func (s *cached) store(ctx context.Context, kind, key string, v any, healthy boo
 		s.metrics.Write(kind, WriteBypass)
 		return
 	}
+	if ctx.Err() != nil { // запрос уже отменён: SET с отменённым ctx упал бы без вины Redis
+		s.metrics.Write(kind, WriteBypass)
+		slog.Debug("cache: write skipped, request context done", "key", key)
+		return
+	}
 	cctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
 	defer cancel()
 	if err := s.cache.SetJSON(cctx, key, v, s.ttl); err != nil {
+		if ctx.Err() != nil { // отмена во время SET
+			s.metrics.Write(kind, WriteBypass)
+			slog.Debug("cache: write interrupted by request context", "key", key, "err", err)
+			return
+		}
 		s.metrics.Write(kind, WriteError)
 		slog.Warn("cache: write error", "key", key, "err", err)
-		if ctx.Err() == nil {
-			s.openPause(key, err)
-		}
+		s.openPause(key, err)
 		return
 	}
 	s.metrics.Write(kind, WriteOK)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,25 +232,36 @@ func TestCachedLateSetDoesNotServeStale(t *testing.T) {
 }
 
 // TestCachedTwoReplicas: две реплики (два декоратора на общем Redis и общем хранилище). Запись через одну сразу видна
-// при чтении через другую, без обмена сообщениями между ними.
+// при чтении через другую, без обмена сообщениями между ними. Обе реплики до записи успели закешировать отчёт и бюджеты.
 func TestCachedTwoReplicas(t *testing.T) {
 	captureLog(t)
 	mr := miniredis.RunT(t)
 	c := cache.New(cache.Config{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
 	stk := newStack()
-	a := stk.cached(stk.svc, c)
-	b := stk.cached(stk.svc, c)
+	ma, mb := newFakeMetrics(), newFakeMetrics()
+	a := stk.cached(stk.svc, c, WithMetrics(ma))
+	b := stk.cached(stk.svc, c, WithMetrics(mb))
 	ctx := context.Background()
 
 	_, err := a.AddTransaction(ctx, testUser, domain.Transaction{Amount: 10, Category: "food", Date: day(10, 1)})
 	require.NoError(t, err)
+	require.NoError(t, a.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 50}))
 	r, err := a.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	require.Equal(t, 10.0, r.Total)
+	budgets, err := a.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+	require.Equal(t, 50.0, budgets[0].Limit)
+
 	r, err = b.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
-	require.Equal(t, 10.0, r.Total, "B читает из общего кеша")
+	require.Equal(t, 10.0, r.Total)
+	assert.Equal(t, 1, mb.read(CacheReport, ReadHit), "B читает отчёт из общего кеша, а не считает сам")
+	budgets, err = b.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+	require.Equal(t, 50.0, budgets[0].Limit)
+	assert.Equal(t, 1, mb.read(CacheBudgets, ReadHit), "B читает бюджеты из общего кеша")
 
 	_, err = b.AddTransaction(ctx, testUser, domain.Transaction{Amount: 5, Category: "food", Date: day(10, 2)})
 	require.NoError(t, err)
@@ -258,9 +270,58 @@ func TestCachedTwoReplicas(t *testing.T) {
 	assert.Equal(t, 15.0, r.Total, "запись через B сразу видна на A")
 
 	require.NoError(t, b.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
-	budgets, err := a.ListBudgets(ctx, testUser)
+	budgets, err = a.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
-	assert.Len(t, budgets, 1)
+	require.Len(t, budgets, 1)
+	assert.Equal(t, 100.0, budgets[0].Limit, "новый лимит, записанный через B, виден на A, хотя A закешировала старый")
+	assert.Equal(t, 2, ma.read(CacheBudgets, ReadMiss), "после записи A снова пошла в базу")
+}
+
+// lateBudgetsService считает список бюджетов у inner и только после этого вызывает hook (аналог lateSetService).
+type lateBudgetsService struct {
+	Service
+	hook func()
+}
+
+func (l lateBudgetsService) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
+	r, err := l.Service.ListBudgets(ctx, userID)
+	if l.hook != nil {
+		l.hook()
+	}
+	return r, err
+}
+
+// TestCachedLateBudgetsSetDoesNotServeStale - та же гонка для кеша бюджетов: читатель прочитал ревизию N и посчитал
+// список, SetBudget поднял ревизию, читатель записал старый список. Он лежит под ключом rN, а следующий читатель
+// смотрит ключ r(N+1) и видит новый лимит.
+func TestCachedLateBudgetsSetDoesNotServeStale(t *testing.T) {
+	captureLog(t)
+	fc := newFakeCache()
+	stk := newStack()
+	ctx := context.Background()
+	require.NoError(t, stk.svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 10}))
+	oldRev := stk.rev(t, testUser)
+
+	late := lateBudgetsService{Service: stk.svc}
+	late.hook = func() {
+		require.NoError(t, stk.svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 20}))
+	}
+	s := stk.cached(late, fc)
+
+	stale, err := s.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+	require.Len(t, stale, 1)
+	assert.Equal(t, 10.0, stale[0].Limit, "читатель вернул то, что видел до записи")
+	assert.True(t, fc.has(budgetsKey(testUser, oldRev)), "старый список записан под старой ревизией")
+	assert.False(t, fc.has(budgetsKey(testUser, oldRev+1)))
+
+	late.hook = nil
+	s = stk.cached(late, fc)
+	fresh, err := s.ListBudgets(ctx, testUser)
+	require.NoError(t, err)
+	require.Len(t, fresh, 1)
+	assert.Equal(t, 20.0, fresh[0].Limit, "следующий читатель не видит запоздавший SET")
+	assert.True(t, fc.has(budgetsKey(testUser, oldRev+1)))
 }
 
 func TestCachedRevisionReadErrorServesFromInner(t *testing.T) {
@@ -299,14 +360,13 @@ func TestCachedRevisionReadCanceledIsNotCountedAsError(t *testing.T) {
 }
 
 // TestCachedBumpFailureIsCountedAndReturned: если запись не смогла поднять ревизию, клиент получает ошибку,
-// а счётчик ошибок инвалидации растёт. (Откат данных в PostgreSQL проверяют тесты репозитория; память откатов не знает.)
+// а счётчик ошибок инвалидации растёт. Откат данных при ошибке Bump проверяет TestBumpFailureRollsBackWrite на PostgreSQL
+// (память откатов не знает).
 func TestCachedBumpFailureIsCountedAndReturned(t *testing.T) {
 	captureLog(t)
 	boom := errors.New("boom")
 	st := memory.New()
-	repos := st.Repos()
-	repos.Revisions = failingRevisions{RevisionRepository: repos.Revisions, err: boom}
-	svc := New(repos, failingTx{st: st, err: boom})
+	svc := New(st.Repos(), failingTx{st: st, err: boom}) // Revisions вне транзакции рабочий, падает только Bump внутри неё
 	m := newFakeMetrics()
 	fc := newFakeCache()
 	s := NewCached(svc, fc, st.Repos().Revisions, WithMetrics(m))
@@ -330,6 +390,161 @@ func TestCachedBumpFailureIsCountedAndReturned(t *testing.T) {
 	// отклонённая валидацией запись - не ошибка инвалидации
 	require.Error(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "", Limit: 1}))
 	assert.Equal(t, 4, m.invalidations)
+}
+
+// cancelBumpTx отменяет контекст запроса внутри Bump и возвращает ошибку, не похожую на отмену: так бывает, когда драйвер
+// оборачивает причину в свою ошибку или клиент уходит, пока запись ждёт строку ревизии.
+type cancelBumpTx struct {
+	st     *memory.Store
+	cancel context.CancelFunc
+	err    error
+}
+
+type cancelRevisions struct {
+	domain.RevisionRepository
+	cancel context.CancelFunc
+	err    error
+}
+
+func (c cancelRevisions) Bump(context.Context, int64) error {
+	c.cancel()
+	return c.err
+}
+
+func (f cancelBumpTx) WithinTx(ctx context.Context, fn func(context.Context, domain.Repos) error) error {
+	return f.st.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
+		r.Revisions = cancelRevisions{RevisionRepository: r.Revisions, cancel: f.cancel, err: f.err}
+		return fn(ctx, r)
+	})
+}
+
+// TestCachedBumpCanceledByClientIsNotInvalidationError: дедлайн или отмена клиента, пришедшие во время Bump, - не сбой
+// хранилища. Ошибка возвращается клиенту, но счётчик ошибок инвалидации (на него ставят алерт) не растёт и Warn не пишется.
+func TestCachedBumpCanceledByClientIsNotInvalidationError(t *testing.T) {
+	boom := errors.New("write tcp: i/o timeout")
+	tests := []struct {
+		name string
+		run  func(t *testing.T, st *memory.Store) (Service, context.Context, *fakeMetrics)
+	}{
+		{"ctx canceled during Bump", func(t *testing.T, st *memory.Store) (Service, context.Context, *fakeMetrics) {
+			ctx, cancel := context.WithCancel(context.Background())
+			m := newFakeMetrics()
+			svc := New(st.Repos(), cancelBumpTx{st: st, cancel: cancel, err: boom})
+			return NewCached(svc, newFakeCache(), st.Repos().Revisions, WithMetrics(m)), ctx, m
+		}},
+		{"deadline exceeded in error chain", func(t *testing.T, st *memory.Store) (Service, context.Context, *fakeMetrics) {
+			m := newFakeMetrics()
+			svc := New(st.Repos(), failingTx{st: st, err: fmt.Errorf("wait for row lock: %w", context.DeadlineExceeded)})
+			return NewCached(svc, newFakeCache(), st.Repos().Revisions, WithMetrics(m)), context.Background(), m
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := captureLog(t)
+			s, ctx, m := tt.run(t, memory.New())
+
+			err := s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100})
+			require.ErrorIs(t, err, ErrRevisionBump, "клиент получает ошибку")
+			_, err = s.AddTransaction(ctx, testUser, domain.Transaction{Amount: 1, Category: "food", Date: day(10, 1)})
+			require.Error(t, err)
+
+			assert.Zero(t, m.invalidations, "отмена клиента не загрязняет метрику")
+			assert.NotContains(t, buf.String(), "revision bump failed")
+		})
+	}
+}
+
+// TestCachedClientCancelIsNotCacheError: отмена запроса клиентом после расчёта отчёта не считается ошибкой Redis:
+// SET с отменённым ctx не пробуется (bypass), ошибок записи и паузы нет.
+func TestCachedClientCancelIsNotCacheError(t *testing.T) {
+	captureLog(t)
+	fc := newFakeCache()
+	m := newFakeMetrics()
+	stk := seededStack(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	late := lateSetService{Service: stk.svc, hook: cancel} // клиент уходит после расчёта, до SET
+	s := stk.cached(late, fc, WithMetrics(m))
+
+	_, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
+	require.NoError(t, err)
+
+	_, sets := fc.ops()
+	assert.Zero(t, sets, "SET отменённым запросом не пробуется")
+	assert.Equal(t, 1, m.write(CacheReport, WriteBypass))
+	assert.Zero(t, m.write(CacheReport, WriteError))
+	assert.Zero(t, m.read(CacheReport, ReadError))
+	assert.False(t, s.(*cached).paused(), "пауза не открывалась")
+}
+
+// TestCachedInterruptedImportRevisionMatchesAccepted: импорт, прерванный отменой после K принятых строк, поднял ревизию
+// ровно на K, кеш прежнего отчёта закрыт новым ключом, и следующий отчёт свежий. Сервис настоящий (память), а не заглушка.
+func TestCachedInterruptedImportRevisionMatchesAccepted(t *testing.T) {
+	captureLog(t)
+	st := memory.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc := New(st.Repos(), &cancelAfterAddsTx{st: st, after: 2, cancel: cancel})
+	fc := newFakeCache()
+	m := newFakeMetrics()
+	s := NewCached(svc, fc, st.Repos().Revisions, WithMetrics(m))
+	bg := context.Background()
+
+	before, err := s.GetReportSummary(bg, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	require.Zero(t, before.Total)
+	require.Equal(t, 1, m.write(CacheReport, WriteOK), "пустой отчёт закеширован")
+
+	summary, err := s.ImportTransactions(ctx, testUser, importTxs(6, "food", 10), 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Positive(t, summary.Accepted)
+	require.Less(t, summary.Accepted, 6, "импорт прерван")
+
+	rev, err := st.Repos().Revisions.Get(bg, testUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, summary.Accepted, rev, "ревизия выросла на число принятых, ни одна запись не осталась без ревизии")
+	expenses, err := st.Repos().Expenses.List(bg, testUser)
+	require.NoError(t, err)
+	assert.Len(t, expenses, summary.Accepted)
+	assert.Zero(t, m.invalidations)
+
+	after, err := s.GetReportSummary(bg, testUser, day(10, 1), day(10, 31))
+	require.NoError(t, err)
+	assert.Equal(t, 2, m.read(CacheReport, ReadMiss), "после импорта отчёт - промах, ключ новой ревизии")
+	assert.Equal(t, 10*float64(summary.Accepted), after.Total, "в отчёте все принятые строки")
+}
+
+// cancelAfterAddsTx отменяет ctx после after-го успешного Expenses.Add (до Bump): так отмена приходит между записью и ревизией.
+type cancelAfterAddsTx struct {
+	st     *memory.Store
+	after  int
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	n      int
+}
+
+func (c *cancelAfterAddsTx) WithinTx(ctx context.Context, fn func(context.Context, domain.Repos) error) error {
+	return c.st.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
+		r.Expenses = &cancelAfterAddsExpenses{ExpenseRepository: r.Expenses, tx: c}
+		return fn(ctx, r)
+	})
+}
+
+type cancelAfterAddsExpenses struct {
+	domain.ExpenseRepository
+	tx *cancelAfterAddsTx
+}
+
+func (e *cancelAfterAddsExpenses) Add(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
+	saved, err := e.ExpenseRepository.Add(ctx, userID, t)
+	if err == nil {
+		e.tx.mu.Lock()
+		e.tx.n++
+		if e.tx.n == e.tx.after {
+			e.tx.cancel()
+		}
+		e.tx.mu.Unlock()
+	}
+	return saved, err
 }
 
 func TestCachedInterruptedImportKeepsSummary(t *testing.T) {

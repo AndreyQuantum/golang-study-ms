@@ -23,14 +23,12 @@ func realRedis(t *testing.T) (*Cache, *redis.Client) {
 	addr := redistest.Addr(t) // пропуск без переменной; замок: CLIENT PAUSE замораживает весь сервер
 	c := New(Config{Addr: addr, DB: redisTestDB})
 	require.NoError(t, c.Ping(context.Background()), "Redis по LEDGER_TEST_REDIS_ADDR недоступен")
-	// второй клиент для управления сервером: без коротких таймаутов, чтобы CLIENT PAUSE не задел его вызовы
-	admin := redis.NewClient(&redis.Options{Addr: addr, DB: redisTestDB})
+	// второй клиент для управления сервером: таймаут чтения у него длиннее любой паузы теста
+	admin := redistest.Admin(t, addr)
 	require.NoError(t, admin.FlushDB(context.Background()).Err())
 	t.Cleanup(func() {
-		// на случай, если тест упал посреди паузы
-		_ = admin.Do(context.Background(), "CLIENT", "UNPAUSE").Err()
+		// паузы тестов уже дождались (redistest.Pause), поэтому FLUSHDB не упрётся в замороженный сервер
 		_ = admin.FlushDB(context.Background()).Err()
-		_ = admin.Close()
 		_ = c.Close()
 	})
 	return c, admin
@@ -86,19 +84,19 @@ func TestRealRedisPausedServerFailsFast(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, c.SetJSON(ctx, "k", payload{Name: "a"}, time.Minute))
 
-	require.NoError(t, admin.Do(ctx, "CLIENT", "PAUSE", "1500", "ALL").Err())
-	t.Cleanup(func() { _ = admin.Do(context.Background(), "CLIENT", "UNPAUSE").Err() })
+	pauseEnd := redistest.Pause(t, admin, 1500*time.Millisecond)
 
 	start := time.Now()
 	var got payload
 	_, err := c.GetJSON(ctx, "k", &got)
 	assert.Error(t, err, "чтение при паузе Redis - ошибка по таймауту")
-	assert.Less(t, time.Since(start), 700*time.Millisecond, "без повторов: один таймаут, а не несколько")
+	// один таймаут чтения (250 мс); с одним повтором вышло бы около 510 мс
+	assert.Less(t, time.Since(start), 450*time.Millisecond, "без повторов: один таймаут, а не несколько")
 
 	start = time.Now()
 	err = c.SetJSON(ctx, "k2", payload{Name: "b"}, time.Minute)
 	assert.Error(t, err)
-	assert.Less(t, time.Since(start), 700*time.Millisecond)
+	assert.Less(t, time.Since(start), 450*time.Millisecond, "запись тоже без повторов")
 
 	// таймаут из контекста вызова тоже соблюдается (так ограничивает декоратор: cacheOpTimeout 300 мс)
 	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
@@ -108,9 +106,10 @@ func TestRealRedisPausedServerFailsFast(t *testing.T) {
 	assert.Error(t, err)
 	assert.Less(t, time.Since(start), 400*time.Millisecond)
 
-	require.NoError(t, admin.Do(ctx, "CLIENT", "UNPAUSE").Err())
+	// CLIENT UNPAUSE на Redis 7.4 сам ждёт конец паузы, поэтому ждём её истечения
+	redistest.WaitPauseEnd(t, admin, pauseEnd)
 	ok, err := c.GetJSON(ctx, "k", &got)
-	require.NoError(t, err, "после снятия паузы клиент работает")
+	require.NoError(t, err, "после истечения паузы клиент работает")
 	assert.True(t, ok)
 }
 

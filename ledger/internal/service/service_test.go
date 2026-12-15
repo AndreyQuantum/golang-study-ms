@@ -139,6 +139,23 @@ func TestAddTransactionIsAtomic(t *testing.T) {
 	assert.Equal(t, want, sp.calls, "блокировка, сумма, вставка и поднятие ревизии, всё внутри транзакции, ревизия последней")
 }
 
+// TestSetBudgetIsAtomic: Upsert бюджета и поднятие ревизии идут в одной транзакции, ревизия последней. Иначе ошибка Bump
+// не откатила бы бюджет, а запись без ревизии оставила бы в кеше старый список.
+func TestSetBudgetIsAtomic(t *testing.T) {
+	sp := newSpy()
+	svc := sp.service()
+
+	require.NoError(t, svc.SetBudget(context.Background(), testUser, domain.Budget{Category: "food", Limit: 100}))
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	want := []call{
+		{"Budgets.Upsert", true},
+		{"Revisions.Bump", true},
+	}
+	assert.Equal(t, want, sp.calls, "Upsert и Bump в одной транзакции, ревизия последней")
+}
+
 func TestAddTransactionWithoutBudgetStillInTx(t *testing.T) {
 	sp := newSpy()
 	svc := sp.service()

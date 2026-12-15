@@ -4,11 +4,14 @@
 package redistest
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // DB - номер базы Redis, которую тесты чистят (FLUSHDB только её).
@@ -29,6 +32,50 @@ func Addr(t *testing.T) string {
 	}
 	lock(t)
 	return addr
+}
+
+// adminReadTimeout - ReadTimeout клиента управления: больше любой паузы, которую берут тесты (до 3 секунд).
+const adminReadTimeout = 10 * time.Second
+
+// Admin возвращает клиента для управления сервером (FLUSHDB, CLIENT PAUSE, проверки). Таймауты у него длинные,
+// в отличие от клиента кеша. Redis 7.4 при CLIENT PAUSE ALL задерживает и CLIENT UNPAUSE, поэтому снять паузу досрочно
+// нельзя: после неё нужно ждать её конец (Pause).
+func Admin(t *testing.T, addr string) *redis.Client {
+	t.Helper()
+	admin := redis.NewClient(&redis.Options{Addr: addr, DB: DB, ReadTimeout: adminReadTimeout, WriteTimeout: adminReadTimeout})
+	t.Cleanup(func() { _ = admin.Close() })
+	return admin
+}
+
+// Pause замораживает сервер на d (CLIENT PAUSE ALL) и возвращает момент конца паузы. Досрочно её не снять:
+// в t.Cleanup тест ждёт конец паузы, чтобы следующие тесты и FLUSHDB не упёрлись в замороженный Redis.
+func Pause(t *testing.T, admin *redis.Client, d time.Duration) (end time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	end = time.Now().Add(d)
+	if err := admin.Do(ctx, "CLIENT", "PAUSE", d.Milliseconds(), "ALL").Err(); err != nil {
+		t.Fatalf("CLIENT PAUSE: %v", err)
+	}
+	t.Cleanup(func() { WaitPauseEnd(t, admin, end) })
+	return end
+}
+
+// WaitPauseEnd ждёт конец паузы и убеждается, что сервер отвечает.
+func WaitPauseEnd(t *testing.T, admin *redis.Client, end time.Time) {
+	t.Helper()
+	time.Sleep(time.Until(end))
+	deadline := time.Now().Add(adminReadTimeout)
+	for {
+		err := admin.Ping(context.Background()).Err()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("Redis не ответил после паузы: %v", err)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func lock(t *testing.T) {

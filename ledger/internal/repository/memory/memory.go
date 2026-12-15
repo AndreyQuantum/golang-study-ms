@@ -47,8 +47,10 @@ func (s *Store) repos(locked bool) domain.Repos {
 }
 
 // WithinTx держит mutex на всё время fn, поэтому проверка лимита и вставка атомарны.
-// Ограничения: отката нет (сервис делает запись последней операцией fn), а вложенный
-// WithinTx приведёт к deadlock - внутри fn пользуйтесь только переданными repos.
+// Ограничения: отката нет, а вложенный WithinTx приведёт к deadlock - внутри fn пользуйтесь
+// только переданными repos. Сервис делает запись (Expenses.Add, Budgets.Upsert) и сразу за ней Revisions.Bump;
+// чтобы между ними запись не осталась без ревизии, Bump внутри транзакции не проверяет ctx
+// и после уже сделанной записи в памяти упасть не может.
 func (s *Store) WithinTx(ctx context.Context, fn func(ctx context.Context, repos domain.Repos) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -227,7 +229,8 @@ type revisionRepo struct {
 }
 
 func (r *revisionRepo) Bump(ctx context.Context, userID int64) error {
-	if err := ctx.Err(); err != nil {
+	// внутри WithinTx (locked) отката нет, поэтому ctx не проверяем: запись перед Bump уже сделана
+	if err := ctx.Err(); err != nil && !r.locked {
 		return err
 	}
 	defer r.s.lock(r.locked)()

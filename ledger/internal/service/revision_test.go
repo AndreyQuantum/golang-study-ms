@@ -77,10 +77,9 @@ func TestBumpFailureIsRevisionError(t *testing.T) {
 	ctx := context.Background()
 	boom := errors.New("boom")
 	st := memory.New()
-	repos := st.Repos()
-	repos.Revisions = failingRevisions{RevisionRepository: repos.Revisions, err: boom}
-	// WithinTx памяти отдаёт свои repos, поэтому оборачиваем TxManager.
-	svc := New(repos, failingTx{st: st, err: boom})
+	// Revisions вне транзакции остаётся рабочим: Bump падает только внутри WithinTx. Если бы SetBudget или AddTransaction
+	// поднимали ревизию мимо транзакции, ошибки бы не было и тест упал.
+	svc := New(st.Repos(), failingTx{st: st, err: boom})
 
 	err := svc.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100})
 	var re *RevisionError
