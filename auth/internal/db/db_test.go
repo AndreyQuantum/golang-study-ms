@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -71,6 +72,10 @@ func TestOpenUnreachable(t *testing.T) {
 func TestOpenPoolSettings(t *testing.T) {
 	dsn := os.Getenv("AUTH_TEST_DATABASE_URL")
 	if dsn == "" {
+		// testdb импортирует этот пакет, поэтому строгий режим проверяется здесь напрямую
+		if strict, _ := strconv.ParseBool(os.Getenv("AUTH_TEST_REQUIRE_INTEGRATION")); strict {
+			t.Fatal("AUTH_TEST_DATABASE_URL не задана (строгий режим AUTH_TEST_REQUIRE_INTEGRATION: тест нельзя пропускать)")
+		}
 		t.Skip("AUTH_TEST_DATABASE_URL is not set")
 	}
 	pool, err := Open(context.Background(), dsn)

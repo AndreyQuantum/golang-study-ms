@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,14 +19,21 @@ import (
 
 const (
 	// EnvURL - DSN тестовой базы с применёнными миграциями auth.
-	EnvURL  = "AUTH_TEST_DATABASE_URL"
-	lockKey = 0x61757468 // "auth"
+	EnvURL = "AUTH_TEST_DATABASE_URL"
+	// EnvRequire - строгий режим: при AUTH_TEST_REQUIRE_INTEGRATION=1 отсутствие DSN - ошибка, а не пропуск теста.
+	// В CI пропуск опасен: забытая переменная дала бы зелёный прогон без проверок БД.
+	EnvRequire = "AUTH_TEST_REQUIRE_INTEGRATION"
+	lockKey    = 0x61757468 // "auth"
 )
 
-// Main - тело TestMain для пакетов с БД-тестами. Без AUTH_TEST_DATABASE_URL просто запускает тесты.
+// Main - тело TestMain для пакетов с БД-тестами. Без AUTH_TEST_DATABASE_URL просто запускает тесты (БД-тесты пропустятся), а в строгом режиме завершается с ошибкой.
 func Main(m *testing.M) {
 	dsn := os.Getenv(EnvURL)
 	if dsn == "" {
+		if Strict() {
+			fmt.Fprintf(os.Stderr, "testdb: %s не задана, а строгий режим %s включён: тесты нельзя пропускать\n", EnvURL, EnvRequire)
+			os.Exit(1)
+		}
 		os.Exit(m.Run())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -53,11 +61,20 @@ func Main(m *testing.M) {
 	os.Exit(code)
 }
 
-// DSN возвращает DSN тестовой базы или пропускает тест, если AUTH_TEST_DATABASE_URL не задана.
+// Strict сообщает, включён ли строгий режим (AUTH_TEST_REQUIRE_INTEGRATION=1 или true).
+func Strict() bool {
+	v, err := strconv.ParseBool(os.Getenv(EnvRequire))
+	return err == nil && v
+}
+
+// DSN возвращает DSN тестовой базы. Если AUTH_TEST_DATABASE_URL не задана, тест пропускается, а в строгом режиме проваливается.
 func DSN(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv(EnvURL)
 	if dsn == "" {
+		if Strict() {
+			t.Fatalf("%s не задана (строгий режим %s: тест нельзя пропускать)", EnvURL, EnvRequire)
+		}
 		t.Skip(EnvURL + " is not set")
 	}
 	return dsn

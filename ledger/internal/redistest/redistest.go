@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testenv"
 )
 
 // DB - номер базы Redis, которую тесты чистят (FLUSHDB только её).
@@ -22,14 +24,11 @@ const (
 	staleLock = 30 * time.Second // замок старше считается брошенным упавшим тестом
 )
 
-// Addr возвращает адрес Redis из LEDGER_TEST_REDIS_ADDR или пропускает тест, если переменная не задана.
+// Addr возвращает адрес Redis из LEDGER_TEST_REDIS_ADDR или пропускает тест, если переменная не задана (в строгом режиме - проваливает).
 // Тест получает замок на всё время работы: параллельные пакеты не мешают друг другу паузой сервера.
 func Addr(t *testing.T) string {
 	t.Helper()
-	addr := os.Getenv("LEDGER_TEST_REDIS_ADDR")
-	if addr == "" {
-		t.Skip("LEDGER_TEST_REDIS_ADDR не задан: тесты на настоящем Redis пропущены")
-	}
+	addr := testenv.Env(t, "LEDGER_TEST_REDIS_ADDR")
 	lock(t)
 	return addr
 }
