@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Проверка стенда docker compose итогового проекта: сборка образов, пять сервисов (db, redis, ledger, auth, gateway),
 # healthcheck, миграции при старте (-migrate), регистрация и вход, все эндпоинты с токеном, 401 без токена, CSV,
-# отчёт с процентом от бюджета, cache hit в логах ledger, Swagger, /ready, изоляция данных пользователей, импорт банковской
+# отчёт с процентом от бюджета, hit/miss кеша в /metrics и логах ledger (LOG_LEVEL=debug), свежий отчёт сразу после записи (ревизия в ключе), Swagger, /ready, изоляция данных пользователей, импорт банковской
 # выписки, помесячный лимит бюджета, работа при остановленном Redis, быстрые 503 и /ready 503 при остановленном ledger,
 # graceful shutdown.
 # Поднимает отдельный проект finalsmoke на нестандартных портах и сносит только его; рабочий стенд и его .env не трогает.
@@ -15,7 +15,8 @@ cd "$(dirname "$0")/.." || exit 2
 
 P=finalsmoke
 # переменные окружения приоритетнее файла .env, поэтому рабочий .env (если есть) на проверку не влияет
-export DB_PORT=15432 REDIS_PORT=16379 GATEWAY_PORT=18080 LEDGER_PORT=15051 AUTH_PORT=15052
+export DB_PORT=15432 REDIS_PORT=16379 GATEWAY_PORT=18080 LEDGER_PORT=15051 AUTH_PORT=15052 LEDGER_METRICS_PORT=19090
+export LEDGER_LOG_LEVEL=debug   # hit/miss кеша пишутся на уровне Debug
 export REQUEST_TIMEOUT=5s JWT_TTL=1h
 # учетные данные БД и пароль Redis тоже фиксированы: иначе их подтянул бы рабочий .env, а psql ниже ходит как postgres/cashapp
 export POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres POSTGRES_DB=cashapp REDIS_PASSWORD=
@@ -84,6 +85,14 @@ within() {
   else fail "$1: ${ELAPSED}с дольше предела ${2}с"; fi
 }
 
+# metric "серия": значение счётчика из /metrics ledger (например 'ledger_cache_reads_total{cache="report",result="hit"}');
+# нет серии - 0. Метрики публикуются на 127.0.0.1:$LEDGER_METRICS_PORT.
+metric() {
+  local v
+  v=$(curl -s "http://127.0.0.1:${LEDGER_METRICS_PORT}/metrics" | grep -F -- "$1 " | head -1 | awk '{print $2}')
+  printf '%s' "${v:-0}"
+}
+
 wait_healthy() { # сервис, секунд
   local svc=$1 limit=$2 i st=""
   for ((i = 0; i < limit; i++)); do
@@ -110,7 +119,7 @@ for tool in docker curl; do
   command -v "$tool" >/dev/null || { echo "нет утилиты $tool"; exit 2; }
 done
 docker info >/dev/null 2>&1 || { echo "docker daemon недоступен"; exit 2; }
-for port in "$DB_PORT" "$REDIS_PORT" "$GATEWAY_PORT" "$LEDGER_PORT" "$AUTH_PORT"; do
+for port in "$DB_PORT" "$REDIS_PORT" "$GATEWAY_PORT" "$LEDGER_PORT" "$AUTH_PORT" "$LEDGER_METRICS_PORT"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "порт $port занят"; exit 2; fi
 done
 $DC config --quiet || { fail "docker compose config"; exit 1; }
@@ -205,13 +214,29 @@ contains "экспорт: заголовок CSV" "id,date,category,amount,descr
 contains "экспорт: строка транзакции" "2025-09-10,smoke,450,lunch" "$BODY"
 
 echo "== 9. отчёт с процентом и кеш"
+RHIT='ledger_cache_reads_total{cache="report",result="hit"}'
+RMISS='ledger_cache_reads_total{cache="report",result="miss"}'
+hit0=$(metric "$RHIT"); miss0=$(metric "$RMISS")
 http "GET /api/reports/summary" 200 GET "/api/reports/summary?from=2025-09-10&to=2025-09-10"
 contains "отчёт: процент от бюджета" '{"category":"smoke","total":450,"budget":500,"percent_of_budget":90}' "$BODY"
 contains "отчёт: бюджет без расходов" '{"category":"кино","total":0,"budget":100,"percent_of_budget":0}' "$BODY"
+miss1=$(metric "$RMISS")
+[ "$miss1" -gt "$miss0" ] && ok "метрики: первый отчёт - cache miss ($miss0 -> $miss1)" || fail "метрики: miss не вырос ($miss0 -> $miss1)"
 http "GET /api/reports/summary повторно" 200 GET "/api/reports/summary?from=2025-09-10&to=2025-09-10"
+hit1=$(metric "$RHIT")
+[ "$hit1" -gt "$hit0" ] && ok "метрики: повторный отчёт - cache hit ($hit0 -> $hit1)" || fail "метрики: hit не вырос ($hit0 -> $hit1)"
+contains "метрики: счётчик ошибок инвалидации виден" 'ledger_cache_invalidation_errors_total 0' "$(curl -s "http://127.0.0.1:${LEDGER_METRICS_PORT}/metrics")"
 logs=$($DC logs ledger 2>&1)
-contains_re "лог ledger: cache miss" "cache miss report:summary:[0-9]+:2025-09-10:2025-09-10" "$logs"
-contains_re "лог ledger: cache hit" "cache hit report:summary:[0-9]+:2025-09-10:2025-09-10" "$logs"
+contains_re "лог ledger (debug): cache miss" "cache miss key=report:summary:[0-9]+:r[0-9]+:2025-09-10:2025-09-10" "$logs"
+contains_re "лог ledger (debug): cache hit" "cache hit key=report:summary:[0-9]+:r[0-9]+:2025-09-10:2025-09-10" "$logs"
+
+echo "== 9.1. после записи отчёт сразу свежий (ревизия пользователя в ключе, TTL ждать не нужно)"
+http "POST /api/transactions (ещё одна трата за тот же день)" 201 POST /api/transactions '{"amount":11,"category":"nolimit","description":"fresh","date":"2025-09-10"}'
+http "отчёт сразу после записи" 200 GET "/api/reports/summary?from=2025-09-10&to=2025-09-10"
+contains "свежий отчёт содержит новую трату" '{"category":"nolimit","total":11' "$BODY"
+contains "прежние данные на месте" '{"category":"smoke","total":450' "$BODY"
+miss2=$(metric "$RMISS")
+[ "$miss2" -gt "$miss1" ] && ok "после записи ключ другой ревизии: cache miss ($miss1 -> $miss2)" || fail "после записи отчёт не был промахом ($miss1 -> $miss2)"
 http "отчёт с from позже to" 400 GET "/api/reports/summary?from=2025-09-30&to=2025-09-01"
 
 echo "== 9a. помесячный бюджет: трата прошлого месяца не блокирует текущий"
