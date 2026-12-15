@@ -59,7 +59,7 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 |------------------|--------------|----------------------------------------------------------------|
 | `LEDGER_GRPC_ADDR` | `:50051`   | адрес gRPC-сервера `cmd/ledger`                                |
 | `LEDGER_METRICS_ADDR` | `:9090` | адрес HTTP-сервера метрик (`GET /metrics`); пустая строка или `off` отключают, занятый порт - ошибка старта |
-| `LOG_LEVEL`      | `info`       | `debug`, `info`, `warn`, `error` (`cmd/ledger` и `cmd/demo`; в demo по умолчанию `debug`); неверное значение - ошибка старта |
+| `LOG_LEVEL`      | `info`       | уровень сообщений кеша (`slog`): `debug`, `info`, `warn`, `error` (`cmd/ledger` и `cmd/demo`; в demo по умолчанию `debug`); строки `log.Printf` печатаются всегда; неверное значение - ошибка старта |
 | `DATABASE_URL`   | —            | полный DSN PostgreSQL, приоритетнее `DB_*`                     |
 | `DB_HOST`        | `localhost`  | хост PostgreSQL                                                |
 | `DB_PORT`        | `5432`       | порт PostgreSQL                                                |
@@ -447,5 +447,5 @@ CSV: `domain/csv_test.go` (формат, BOM, заголовок, пустые �
 Под `-race` в docker: `docker run --rm -v "$PWD/..:/src" -w /src/ledger -e CGO_ENABLED=1 golang:1.26 go test -race ./...`.
 
 Изоляция пользователей и помесячный бюджет: `service/isolation_test.go`, `grpcserver/isolation_test.go`, общий для memory и pg контракт-тест `repotest` (`monthly.go`: трата в октябре не блокирует ноябрь,
-отчёт за месяц и квартал, граничные даты, конкурентное добавление не превышает лимит месяца), тест миграции `00003` (`app/migrate_userscope_test.go`). Устойчивость: `cache/cache_test.go` и
+отчёт за месяц и квартал, граничные даты, конкурентное добавление не превышает лимит месяца), тесты миграций `00003` и `00005` (`app/migrate_userscope_test.go`, `TestMigration00005UserRevisions`). Устойчивость: `cache/cache_test.go` и
 `service/cached_test.go` (недоступный Redis не задерживает запись, а запись Redis не использует), `grpcserver/serve_test.go` (лимиты сообщений). Формат CSV выписок - `domain/csv_test.go`.

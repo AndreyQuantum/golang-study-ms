@@ -205,15 +205,22 @@ curl -s 127.0.0.1:9090/metrics | grep 'ledger_cache_reads_total{cache="report"'
 поэтому его повтор тоже даёт hit. Кеш сбрасывается после добавления трат, импорта с принятыми строками и изменения бюджета: запись поднимает ревизию пользователя,
 и следующий запрос берёт другой ключ (`report:summary:<user>:r<ревизия>:...`), удалять ключи не нужно.
 
-Hit и miss построчно пишутся в лог на уровне Debug: запустите ledger с `LEDGER_LOG_LEVEL=debug` (`LEDGER_LOG_LEVEL=debug docker compose up -d ledger`), и тогда
+Hit и miss построчно пишутся в лог на уровне Debug. Пересоздайте ledger с `LEDGER_LOG_LEVEL=debug` (контейнер создаётся заново: прежний лог и счётчики `/metrics` обнуляются), затем сделайте те же два запроса отчёта и только после этого смотрите лог:
 
 ```sh
+LEDGER_LOG_LEVEL=debug docker compose up -d ledger
+curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
+curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
 docker compose logs ledger | grep cache
-# ... cache miss key=report:summary:1:r0:2025-09-01:2025-09-30
-# ... cache hit key=report:summary:1:r0:2025-09-01:2025-09-30
+# ... cache miss key=report:summary:1:r<ревизия>:2025-09-01:2025-09-30
+# ... cache hit key=report:summary:1:r<ревизия>:2025-09-01:2025-09-30
 ```
 
-(`r0` - ревизия пользователя на момент запроса; до первой записи ревизии нет, она считается нулевой.)
+`<ревизия>` - счётчик пользователя из таблицы `user_revisions`: каждая принятая транзакция (в том числе строка импорта) и каждый `SetBudget` поднимают его на единицу, поэтому к этому шагу он уже заметно больше нуля. Точное значение:
+
+```sh
+docker compose exec -T db psql -U postgres cashapp -Atc "select revision from user_revisions where user_id = 1"
+```
 
 ## 5. Экспорт CSV
 
@@ -265,7 +272,7 @@ curl -s -X POST http://localhost:8080/api/transactions \
 # 201 {"id":23,"amount":500,"category":"еда","description":"продукты","date":"2025-09-30"}
 
 curl -s "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN"
-# total 76191.25, еда: total 17961, percent_of_budget 99.78; счётчик miss в /metrics снова вырос (в логе при debug - cache miss с новой ревизией в ключе)
+# total 76191.25, еда: total 17961, percent_of_budget 99.78; счётчик miss в /metrics снова вырос (в логе при debug - cache miss с ключом report:summary:1:r<ревизия+1>:..., ревизия на единицу больше прежней)
 ```
 
 ## 7. Помесячный лимит, банковская выписка и изоляция пользователей

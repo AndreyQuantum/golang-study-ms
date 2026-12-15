@@ -151,7 +151,9 @@ curl -i http://localhost:8080/api/transactions          # без токена
 
 ```sh
 curl -s 127.0.0.1:9090/metrics | grep ledger_cache   # счётчики кеша: hit, miss, error, ошибки инвалидации
-LEDGER_LOG_LEVEL=debug docker compose up -d ledger && docker compose logs ledger | grep cache   # cache miss / cache hit на уровне Debug
+# hit/miss в логе - на уровне Debug: пересоздайте ledger с LEDGER_LOG_LEVEL=debug, сделайте два запроса отчёта (см. раздел Redis) и только потом смотрите лог:
+#   LEDGER_LOG_LEVEL=debug docker compose up -d ledger   # перезапуск стирает прежний лог контейнера и обнуляет счётчики
+#   docker compose logs ledger | grep cache              # cache miss / cache hit
 docker compose down                         # данные остаются в томе
 docker compose down -v                      # удалить и данные
 ```
@@ -229,7 +231,7 @@ Gateway стартует и без ledger и auth (gRPC-соединения л�
 |--------------------|------------------|----------|
 | `LEDGER_GRPC_ADDR` | `:50051`         | адрес gRPC-сервера |
 | `LEDGER_METRICS_ADDR` | `:9090`       | адрес HTTP-сервера метрик (`GET /metrics`, формат Prometheus); пустая строка или `off` отключают; занятый порт - ошибка старта |
-| `LOG_LEVEL`        | `info`           | уровень логов: `debug`, `info`, `warn`, `error`; на `debug` кеш пишет каждый hit и miss, неверное значение - ошибка старта |
+| `LOG_LEVEL`        | `info`           | уровень сообщений кеша (`slog`): `debug`, `info`, `warn`, `error`; на `debug` кеш пишет каждый hit и miss. Обычные строки `log.Printf` («connected to PostgreSQL», «listening») печатаются всегда. Неверное значение - ошибка старта |
 | `DATABASE_URL`     | —                | полный DSN PostgreSQL, приоритетнее `DB_*` |
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME` | `localhost`, `5432`, `postgres`, `postgres`, `cashapp` | части DSN, `sslmode=disable` |
 | `REDIS_ADDR`       | `localhost:6379` | адрес Redis |
@@ -254,7 +256,7 @@ Gateway стартует и без ledger и auth (gRPC-соединения л�
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, `postgres`, `cashapp` | учётные данные и база PostgreSQL; из них собирается `DATABASE_URL` ledger и auth. Только латинские буквы и цифры (пароль входит в URL без экранирования); смена пароля не меняет уже созданный том `pgdata` |
 | `REDIS_DB` | `0` | номер базы Redis, в которой ledger хранит кеш |
 | `REDIS_PASSWORD` | пусто | пусто - Redis без пароля, иначе Redis стартует с `--requirepass`, ledger подключается с этим паролем |
-| `LEDGER_LOG_LEVEL` | `info` | уровень логов ledger (`LOG_LEVEL` в контейнере); `debug` показывает hit и miss кеша |
+| `LEDGER_LOG_LEVEL` | `info` | уровень сообщений кеша ledger (`LOG_LEVEL` в контейнере, только `slog`); `debug` показывает hit и miss кеша |
 | `DB_PORT`, `REDIS_PORT`, `LEDGER_PORT`, `LEDGER_METRICS_PORT`, `AUTH_PORT` | `5432`, `6379`, `50051`, `9090`, `50052` | порты на хосте, публикуются только на `127.0.0.1` |
 | `GATEWAY_PORT` | `8080` | порт gateway на хосте |
 | `GATEWAY_BIND` | `0.0.0.0` | адрес публикации gateway: `0.0.0.0` - снаружи, `127.0.0.1` - только с самого сервера (за reverse proxy) |
@@ -476,6 +478,13 @@ curl -X POST "http://localhost:8080/api/transactions/import?workers=1" -H "Autho
   (`ledger_cache_revision_read_errors_total`).
 - Каждая операция с Redis - одноключевая (`GET` и `SET` с TTL), обходов keyspace нет, поэтому схема работает с Redis Cluster и любым шардированием: ключ целиком лежит на одном узле.
 - Цена: в Redis одновременно может лежать несколько ревизий одного отчёта, но каждая живёт не дольше 30 секунд, а на чтении добавляется один быстрый запрос к PostgreSQL.
+- Отмена и дедлайн запроса клиента кеш-ошибкой не считаются: `ledger_cache_invalidation_errors_total` не растёт, если дедлайн истёк внутри `Bump` (параллельные записи одного пользователя ждут друг друга на строке ревизии), а отменённое чтение или запись кеша идёт как `bypass`, а не `error`. Так метрики остаются сигналом о здоровье Redis и PostgreSQL, а не о таймаутах клиентов.
+
+**Раскатка новой версии.** Старые реплики (сброс через `SCAN`, ключи `budgets:<user>` и `report:summary:<user>:<from>:<to>` без ревизии) и новые (ревизия в ключе, запись Redis не трогает)
+не знают друг о друге, поэтому порядок такой: сначала миграция `00005` (таблица `user_revisions`, старые реплики её не используют), затем замена всех реплик ledger целиком без смешанного периода
+(`Recreate`: остановить старые, запустить новые; в compose реплика одна, так и происходит). Если нужна поэтапная замена (`RollingUpdate`), надо принять устаревание не дольше TTL (30 секунд) на время раскатки:
+новая реплика не сбрасывает ключи старой, а старая не поднимает ревизию, поэтому каждая отдаёт данные из своего набора ключей, пока те не истекут. Наборы ключей новой и старой версий не пересекаются
+по именам (у новых в ключе есть `:r<ревизия>`), так что перепутать формат значений нельзя; после замены последней старой реплики устаревание исчезает само.
 
 **Метрики.** `GET /metrics` на `LEDGER_METRICS_ADDR` (по умолчанию `:9090`, в compose - `127.0.0.1:9090`): собственный реестр `prometheus/client_golang` с Go- и process-коллекторами.
 Все серии видны сразу, с нулями: метки (`cache` - `report` или `budgets`, `result`) ограничены фиксированным набором, идентификаторов пользователей среди них нет.
@@ -501,8 +510,11 @@ cd ledger && REDIS_ADDR=localhost:6379 go run ./cmd/ledger -migrate     # connec
 ```sh
 curl -s "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
 curl -s "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN" > /dev/null
-curl -s 127.0.0.1:9090/metrics | grep ledger_cache_reads_total      # report/miss 1, report/hit 1
+curl -s 127.0.0.1:9090/metrics | grep ledger_cache_reads_total      # report/miss вырос на 1, report/hit на 1
 ```
+
+Счётчики накапливаются с запуска ledger, а быстрый старт уже запрашивал этот отчёт, поэтому абсолютные значения зависят от числа прежних запросов (например, miss 2 и hit 1). Смотрите на прирост: запомните значения до двух запросов и сравните после (так же считает `scripts/compose-smoke.sh`).
+Если с первого запроса прошло больше 30 секунд, он снова даст miss, а запись между запросами меняет ключ (ревизию).
 
 В логах hit и miss пишутся на уровне Debug, поэтому для них запустите ledger с `LEDGER_LOG_LEVEL=debug` (в `.env` или `LEDGER_LOG_LEVEL=debug docker compose up -d ledger`):
 
@@ -510,22 +522,25 @@ curl -s 127.0.0.1:9090/metrics | grep ledger_cache_reads_total      # report/mis
 docker compose logs ledger | grep -E 'connected to Redis|cache (hit|miss)'
 ```
 
-Первый запрос даёт `cache miss key=report:summary:1:r0:2025-09-01:2025-09-30`, второй - `cache hit key=...`. Содержимое Redis (если задан `REDIS_PASSWORD`,
-добавьте `-a "$REDIS_PASSWORD"` после `redis-cli`). В командах ниже `1` - id первого зарегистрированного
-пользователя (см. быстрый старт), `r0` - его текущая ревизия (до первой записи 0, после каждой записи на единицу больше); `docker compose exec redis` относится к стенду compose,
+Первый запрос даёт `cache miss key=report:summary:1:r<ревизия>:2025-09-01:2025-09-30`, второй - `cache hit key=...`.
+
+Содержимое Redis (если задан `REDIS_PASSWORD`, добавьте `-a "$REDIS_PASSWORD"` после `redis-cli`). В командах ниже `1` - id первого зарегистрированного
+пользователя (см. быстрый старт), а ревизия - счётчик из таблицы `user_revisions`: быстрый старт уже сделал запись бюджета и транзакции, поэтому она не 0.
+Не подставляйте номер наугад, прочитайте ревизию в `REV` перед командами (после каждой записи она на единицу больше); `docker compose exec redis` относится к стенду compose,
 а для варианта `docker run` выше используйте `docker exec cashcraft-redis redis-cli ...`, логи `cache hit/miss` тогда идут в терминал, где запущен ledger:
 
 ```sh
-docker compose exec redis redis-cli --scan --pattern 'report:summary:*'
-docker compose exec redis redis-cli TTL report:summary:1:r0:2025-09-01:2025-09-30    # не больше 30
-curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null     # заполняет budgets:1:r0
-docker compose exec redis redis-cli GET budgets:1:r0
+REV=$(docker compose exec -T db psql -U postgres cashapp -Atc "select coalesce((select revision from user_revisions where user_id=1),0)")
+docker compose exec redis redis-cli --scan --pattern 'report:summary:1:*'
+docker compose exec redis redis-cli TTL "report:summary:1:r$REV:2025-09-01:2025-09-30"   # не больше 30
+curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null          # заполняет budgets:1:r$REV
+docker compose exec redis redis-cli GET "budgets:1:r$REV"
 curl -s -X POST localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"category":"food","limit":500}' > /dev/null
-docker compose exec redis redis-cli EXISTS budgets:1:r0                              # 1: старый ключ остался до TTL, но его больше не читают
-curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null     # miss: заполняет budgets:1:r1
-docker compose exec redis redis-cli --scan --pattern 'budgets:1:*'                   # budgets:1:r0 и budgets:1:r1
-docker compose exec db psql -U postgres cashapp -c 'select * from user_revisions'    # ревизии пользователей
+docker compose exec redis redis-cli EXISTS "budgets:1:r$REV"                             # 1: старый ключ остался до TTL, но его больше не читают
+curl -s localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN" > /dev/null          # miss: заполняет budgets:1:r$((REV+1))
+docker compose exec redis redis-cli --scan --pattern 'budgets:1:*'                        # budgets:1:r$REV и budgets:1:r$((REV+1)) (старый живёт до 30 с)
+docker compose exec db psql -U postgres cashapp -c 'select * from user_revisions'         # ревизии пользователей
 ```
 
 Свежесть сразу после записи: добавьте транзакцию и повторите отчёт за тот же период, не дожидаясь 30 секунд: новая трата уже в отчёте (miss, ключ с новой ревизией).
@@ -534,7 +549,8 @@ docker compose exec db psql -U postgres cashapp -c 'select * from user_revisions
 [ledger/internal/service/cached_test.go](ledger/internal/service/cached_test.go) (ключи с ревизией, miss/hit, деградация без Redis, поведение при отмене),
 [cached_invalidate_test.go](ledger/internal/service/cached_invalidate_test.go) (запись поднимает ревизию и не обращается к Redis; гонка запоздавшего `SET`; две реплики на общем Redis; ошибки чтения и увеличения ревизии),
 [cached_pause_test.go](ledger/internal/service/cached_pause_test.go) (пауза после ошибки на подменённых часах, метрики) и [revision_test.go](ledger/internal/service/revision_test.go) (ревизия растёт на записи, отклонённая запись её не трогает, импорт поднимает на число принятых);
-метрики - [ledger/internal/metrics](ledger/internal/metrics). Контракт `RevisionRepository` проходят memory и pg (`repotest`), миграцию `00005` проверяет `migrations/embed_test.go` и `app/migrate_test.go`.
+метрики - [ledger/internal/metrics](ledger/internal/metrics). Контракт `RevisionRepository` проходят memory и pg (`repotest`), миграцию `00005` проверяют `migrations/embed_test.go`, `app/migrate_test.go` (версия 5) и `app/migrate_userscope_test.go` (`TestMigration00005UserRevisions`: up/down).
+Атомарность записи и ревизии: spy-тесты порядка вызовов `TestAddTransactionIsAtomic` и `TestSetBudgetIsAtomic` (`service/service_test.go`) и `TestBumpFailureRollsBackWrite` на PostgreSQL (`repository/pg/revision_atomic_test.go`: ошибка `Bump` откатывает бюджет и расход).
 
 **Тесты на настоящем Redis** ([cache_redis_test.go](ledger/internal/cache/cache_redis_test.go) и `TestCachedRealRedisPausedServer`) пропускаются, пока не задан `LEDGER_TEST_REDIS_ADDR`. Они проверяют `GET`/`SET`/TTL
 на живом сервере и поведение при `CLIENT PAUSE`: операции клиента возвращают ошибку не дольше 300 мс (таймауты клиента, без повторов), декоратор отвечает из PostgreSQL и открывает паузу.
@@ -667,7 +683,7 @@ Google-таблица с Apps Script - клиент API (UI проекта): в�
 | 3 | **PostgreSQL + миграции.** Схема миграциями Goose, данные реально в БД, upsert бюджета по категории, данные переживают перезапуск | [ledger/migrations](ledger/migrations) и [auth/migrations](auth/migrations) (goose, встроены в бинари, `-migrate` при старте; `make migrate-up`/`migrate-down`), `ledger/internal/repository/pg` (`ON CONFLICT (user_id, category)`) | `docker compose down && docker compose up -d` - данные в томе `pgdata` на месте; повторный `POST /api/budgets` меняет лимит, а не создаёт строку; `docker compose exec db psql -U postgres cashapp -c 'select * from budgets'` |
 | 4 | **Бизнес-правило, отчёт и CSV-экспорт.** Превышение лимита - транзакция отклоняется (конфликтный код, запись не создаётся); `GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`; простой экспорт в CSV | правило бюджета в `ledger/internal/service` (проверка и вставка под `FOR UPDATE`, [помесячный лимит](#помесячный-бюджет)); отчёт с `total`, `budget`, `percent_of_budget`; `GET /api/transactions/export.csv` | `POST /api/transactions` сверх лимита - 409 `budget exceeded`, в `GET /api/transactions` записи нет; `curl "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN"`; `curl -o transactions.csv localhost:8080/api/transactions/export.csv -H "Authorization: Bearer $TOKEN"` |
 | 5 | **Тестирование.** Table-driven unit-тесты домена и базовые HTTP-тесты хендлеров; тесты зелёные, сформирован `cover.out` | табличные тесты на testify во всех модулях, интеграционные с PostgreSQL, bufconn, контрактные; [Тесты и покрытие](#тесты-и-покрытие), таблица покрытия | `make test`, `make cover` (создаёт `cover.out` в каждом модуле и в корне), `go test -race ./...` в docker |
-| 6 | **Redis-кеш отчёта.** В Ledger кешируется результат отчёта по периоду с TTL; демонстрируется cache hit/miss (повторный вызов/логи) | `ledger/internal/service/cached.go`, `ledger/internal/cache` ([раздел Redis](#redis-экзамен-нереляционные-базы-данных)): ключ `report:summary:<user>:r<ревизия>:<from>:<to>`, TTL 30 секунд, сброс записью через ревизию пользователя (без `SCAN`), метрики hit/miss/error | дважды `GET /api/reports/summary` с теми же датами, затем `curl 127.0.0.1:9090/metrics \| grep ledger_cache` (miss 1, hit 1) или, при `LEDGER_LOG_LEVEL=debug`, `docker compose logs ledger \| grep cache` |
+| 6 | **Redis-кеш отчёта.** В Ledger кешируется результат отчёта по периоду с TTL; демонстрируется cache hit/miss (повторный вызов/логи) | `ledger/internal/service/cached.go`, `ledger/internal/cache` ([раздел Redis](#redis-экзамен-нереляционные-базы-данных)): ключ `report:summary:<user>:r<ревизия>:<from>:<to>`, TTL 30 секунд, сброс записью через ревизию пользователя (без `SCAN`), метрики hit/miss/error | дважды `GET /api/reports/summary` с теми же датами, затем `curl 127.0.0.1:9090/metrics \| grep ledger_cache` (miss и hit растут на 1 за первый и второй запрос) или, при `LEDGER_LOG_LEVEL=debug`, `docker compose logs ledger \| grep cache` |
 | 7 | **gRPC-разделение.** Ledger - отдельный процесс (gRPC-сервер), Gateway - gRPC-клиент; все HTTP-эндпоинты проксируются в Ledger; корректный маппинг gRPC-ошибок в HTTP; ledger в compose | [proto/ledger/v1/ledger.proto](proto/ledger/v1/ledger.proto), `ledger/internal/grpcserver`, `ledger/cmd/ledger`, `ledger/ledgerclient` (контрактный тест), `gateway/main.go`, `gateway/internal/api/respond.go` (400/409/503/504/500), сервис `ledger` в compose; [раздел gRPC](#grpc) | `docker compose ps` (ledger healthy), `grpcurl -plaintext localhost:50051 list`; `docker compose stop ledger` - 503 `ledger service unavailable` и `/ready` 503 |
 | 8 | **JWT.** Минимальный поток получения токена и middleware проверки в Gateway; защищены прикладные эндпоинты; секреты и настройки из env; в README пример вызова защищённого API | auth (`/api/auth/register`, `/api/auth/login`, bcrypt, JWT HS256), `gateway/internal/api/jwt.go` (`RequireJWT`), `JWT_SECRET` только из env (обязателен, от 32 байт), `.env` в `.gitignore` и `.dockerignore`; пример с `Authorization: Bearer $TOKEN` - в [быстром старте](#быстрый-старт-docker-compose) | `curl -i localhost:8080/api/transactions` - 401 `missing or invalid token`; с токеном - 200 |
 | 9 | **Google Таблицы.** Рабочая таблица с Apps Script, минимум две операции (например, создать транзакцию и получить отчёт в лист); скрипты и шаги подключения описаны в README | [sheets/Code.gs](sheets/Code.gs), [sheets/README.md](sheets/README.md), раздел [Google Sheets](#google-sheets); операции: отправить транзакции, отправить бюджеты, построить отчёт в лист, загрузить транзакции | [живая таблица](https://docs.google.com/spreadsheets/d/1FR-KRaI957M_2bIwwMBAu-0fTwpA8M2wwSZyqtRIymw/edit?usp=sharing) со скриншотами в [docs/demo.md](docs/demo.md#живая-таблица-на-стенде-vps): внести траты в таблицу, **Cashapp - Построить отчёт** |

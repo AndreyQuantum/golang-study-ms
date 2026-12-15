@@ -139,7 +139,7 @@ contains "лог ledger: миграции" "migrations:" "$($DC logs ledger 2>&1
 contains "лог auth: миграции" "migrations:" "$($DC logs auth 2>&1)"
 tables=$($DC exec -T db psql -U postgres -d cashapp -tAc \
   "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname = 'public'" 2>&1)
-for t in budgets expenses goose_db_version users auth_goose_db_version; do
+for t in budgets expenses user_revisions goose_db_version users auth_goose_db_version; do
   contains "таблица $t" "$t" "$tables"
 done
 contains "лог ledger: адрес gRPC" "ledger gRPC listening on" "$($DC logs ledger 2>&1)"
@@ -237,6 +237,8 @@ contains "свежий отчёт содержит новую трату" '{"cat
 contains "прежние данные на месте" '{"category":"smoke","total":450' "$BODY"
 miss2=$(metric "$RMISS")
 [ "$miss2" -gt "$miss1" ] && ok "после записи ключ другой ревизии: cache miss ($miss1 -> $miss2)" || fail "после записи отчёт не был промахом ($miss1 -> $miss2)"
+rev=$($DC exec -T db psql -U postgres -d cashapp -tAc "select coalesce(max(revision), 0) from user_revisions" 2>&1 | tr -d '[:space:]')
+case "$rev" in ''|*[!0-9]*|0) fail "user_revisions: ревизия после записей не выросла ($rev)" ;; *) ok "user_revisions: ревизия пользователя выросла после записей ($rev)" ;; esac
 http "отчёт с from позже to" 400 GET "/api/reports/summary?from=2025-09-30&to=2025-09-01"
 
 echo "== 9a. помесячный бюджет: трата прошлого месяца не блокирует текущий"
