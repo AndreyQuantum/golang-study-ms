@@ -44,10 +44,10 @@ func ignoreErr(err error) error {
 func TestCachedWriteMovesRevision(t *testing.T) {
 	okTx := domain.Transaction{Amount: 5, Category: "food", Date: day(10, 1)}
 	tests := []struct {
-		name    string
-		budget  *domain.Budget // бюджет до операции
-		op      func(ctx context.Context, s Service) error
-		bumped  bool // операция поднимает ревизию
+		name   string
+		budget *domain.Budget // бюджет до операции
+		op     func(ctx context.Context, s Service) error
+		bumped bool // операция поднимает ревизию
 	}{
 		{name: "add transaction", op: func(ctx context.Context, s Service) error {
 			_, err := s.AddTransaction(ctx, testUser, okTx)
