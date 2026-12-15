@@ -13,7 +13,7 @@ import (
 
 // Значения меток. Набор фиксирован: id пользователя и ключи в метки не попадают, иначе число серий росло бы без предела.
 var (
-	caches       = []string{"report", "budgets"}
+	caches       = []string{"report"}
 	readResults  = []string{"hit", "miss", "error", "bypass"}
 	writeResults = []string{"ok", "error", "bypass"}
 	probeResults = []string{"ok", "error", "aborted"}
@@ -43,7 +43,7 @@ func New() *Metrics {
 		reg: prometheus.NewRegistry(),
 		reads: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ledger_cache_reads_total",
-			Help: "Чтения кеша по видам (report, budgets) и результату: hit, miss, error (Redis, таймаут, разбор значения), bypass (пауза после ошибки).",
+			Help: "Чтения кеша по виду (сейчас только report) и результату: hit, miss, error (Redis, таймаут, разбор значения), bypass (пауза после ошибки).",
 		}, []string{"cache", "result"}),
 		writes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ledger_cache_writes_total",

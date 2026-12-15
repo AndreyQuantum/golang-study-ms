@@ -348,9 +348,8 @@ func TestCachedHitAndMissAreDebugLevel(t *testing.T) {
 
 func TestCachedKeyContainsUserAndRevision(t *testing.T) {
 	assert.Equal(t, "report:summary:7:r12:2026-10-01:2026-10-31", reportKey(7, 12, day(10, 1), day(10, 31)))
-	assert.Equal(t, "budgets:7:r12", budgetsKey(7, 12))
 	// ключи разных ревизий и пользователей не пересекаются, в том числе у 1 и 12
-	assert.NotEqual(t, budgetsKey(1, 21), budgetsKey(12, 1))
+	assert.NotEqual(t, reportKey(1, 21, day(10, 1), day(10, 2)), reportKey(12, 1, day(10, 1), day(10, 2)))
 	assert.NotEqual(t, reportKey(1, 2, day(10, 1), day(10, 2)), reportKey(1, 3, day(10, 1), day(10, 2)))
 }
 
@@ -371,32 +370,37 @@ func TestCachedReportSummaryKeyPerInterval(t *testing.T) {
 	assert.Len(t, fc.data, 2)
 }
 
-func TestCachedListBudgetsAndRevision(t *testing.T) {
-	buf := captureLog(t)
+// TestCachedListBudgetsBypassesCache: кеш бюджетов убран по результатам измерения (README, «Измерение»): ListBudgets идёт
+// прямо в inner, без чтения ревизии и без обращений к Redis, а новый лимит виден сразу.
+func TestCachedListBudgetsBypassesCache(t *testing.T) {
+	captureLog(t)
 	fc := newFakeCache()
+	m := newFakeMetrics()
 	stk := newStack()
 	inner := &countingService{Service: stk.svc}
-	s := stk.cached(inner, fc)
+	revs := &countingRevisions{RevisionRepository: stk.revs}
+	s := NewCached(inner, fc, revs, WithMetrics(m))
 	ctx := context.Background()
 
 	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
-
-	got, err := s.ListBudgets(ctx, testUser)
-	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 100}}, got)
-	_, err = s.ListBudgets(ctx, testUser)
-	require.NoError(t, err)
-	assert.Equal(t, 1, inner.budgetCalls)
-	assert.Contains(t, buf.String(), `msg="cache hit" key=budgets:1:r1`)
-	assert.Equal(t, 30*time.Second, fc.ttls["budgets:1:r1"])
+	for range 2 {
+		got, err := s.ListBudgets(ctx, testUser)
+		require.NoError(t, err)
+		assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 100}}, got)
+	}
+	assert.Equal(t, 2, inner.budgetCalls, "каждый вызов идёт в inner")
+	assert.Zero(t, revs.gets, "ревизия не читается")
+	gets, sets := fc.ops()
+	assert.Zero(t, gets+sets, "Redis не трогается")
+	assert.Zero(t, m.read(CacheReport, ReadMiss)+m.read(CacheReport, ReadBypass))
 
 	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 200}))
-
-	got, err = s.ListBudgets(ctx, testUser)
+	got, err := s.ListBudgets(ctx, testUser)
 	require.NoError(t, err)
-	assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 200}}, got)
-	assert.Equal(t, 2, inner.budgetCalls)
-	assert.True(t, fc.has("budgets:1:r2"))
+	assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 200}}, got, "новый лимит виден сразу")
+
+	_, err = s.ListBudgets(ctx, 0)
+	assert.Error(t, err, "идентификатор пользователя проверяет inner")
 }
 
 func TestCachedFailedSetBudgetDoesNotChangeRevision(t *testing.T) {
@@ -426,20 +430,13 @@ func TestCachedDegradesWhenCacheFails(t *testing.T) {
 
 	require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 1000}))
 
-	budgets, err := s.ListBudgets(ctx, testUser)
-	require.NoError(t, err)
-	assert.Len(t, budgets, 1)
-
-	clock.Advance(cachePause) // пауза после первой ошибки истекла: Redis пробуется снова
 	report, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
 	require.NoError(t, err)
 	assert.Equal(t, 180.30, report.Total)
 	assert.Contains(t, buf.String(), "redis down")
 	assert.Contains(t, buf.String(), "falling back to database")
-	assert.Equal(t, 1, m.read(CacheBudgets, ReadError))
 	assert.Equal(t, 1, m.read(CacheReport, ReadError))
 	assert.Equal(t, 1, m.write(CacheReport, WriteBypass), "после неудачного чтения запись не пробуется")
-	assert.Equal(t, 1, m.write(CacheBudgets, WriteBypass))
 
 	clock.Advance(cachePause)
 	_, err = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))

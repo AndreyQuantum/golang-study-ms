@@ -68,7 +68,7 @@ func TestSeriesExistFromStart(t *testing.T) {
 	m.Handler().ServeHTTP(srv, httptest.NewRequest("GET", "/metrics", nil))
 	body, _ := io.ReadAll(srv.Result().Body)
 	text := string(body)
-	for _, c := range []string{"report", "budgets"} {
+	for _, c := range []string{"report"} {
 		for _, r := range []string{"hit", "miss", "error", "bypass"} {
 			assert.Contains(t, text, `ledger_cache_reads_total{cache="`+c+`",result="`+r+`"} 0`)
 		}
@@ -81,7 +81,7 @@ func TestSeriesExistFromStart(t *testing.T) {
 	}
 	assert.Contains(t, text, "ledger_cache_state 0")
 	for _, op := range []string{"get", "set"} {
-		assert.Contains(t, text, `ledger_cache_op_duration_seconds_count{cache="budgets",op="`+op+`"} 0`)
+		assert.Contains(t, text, `ledger_cache_op_duration_seconds_count{cache="report",op="`+op+`"} 0`)
 	}
 	assert.Contains(t, text, `ledger_cache_source_duration_seconds_count{cache="report"} 0`)
 	assert.Contains(t, text, "ledger_cache_revision_read_duration_seconds_count 0")
@@ -96,12 +96,12 @@ func TestMetricsMethods(t *testing.T) {
 	m := metrics.New()
 	m.Read("report", "hit")
 	m.Read("report", "hit")
-	m.Write("budgets", "error")
+	m.Write("report", "error")
 	m.InvalidationError()
 	m.RevisionReadError()
 	m.RevisionReadError()
 	assert.EqualValues(t, 2, counter(t, m, "ledger_cache_reads_total", "cache", "report", "result", "hit"))
-	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_writes_total", "cache", "budgets", "result", "error"))
+	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_writes_total", "cache", "report", "result", "error"))
 	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_invalidation_errors_total"))
 	assert.EqualValues(t, 2, counter(t, m, "ledger_cache_revision_read_errors_total"))
 }
@@ -113,17 +113,17 @@ func TestStateProbesAndDurations(t *testing.T) {
 	m.CacheOp("report", "get", 2*time.Millisecond)
 	m.CacheOp("report", "get", 3*time.Millisecond)
 	m.RevisionRead(time.Millisecond)
-	m.Source("budgets", 5*time.Millisecond)
+	m.Source("report", 5*time.Millisecond)
 	assert.EqualValues(t, 2, gauge(t, m, "ledger_cache_state"))
 	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_probes_total", "result", "aborted"))
-	assert.Equal(t, 4, testutil.CollectAndCount(m.Registry(), "ledger_cache_op_duration_seconds"), "новых серий не появилось")
+	assert.Equal(t, 2, testutil.CollectAndCount(m.Registry(), "ledger_cache_op_duration_seconds"), "новых серий не появилось")
 	count, sum := histogram(t, m, "ledger_cache_op_duration_seconds", "cache", "report", "op", "get")
 	assert.EqualValues(t, 2, count)
 	assert.InDelta(t, 0.005, sum, 1e-9)
 	count, sum = histogram(t, m, "ledger_cache_revision_read_duration_seconds")
 	assert.EqualValues(t, 1, count)
 	assert.Positive(t, sum)
-	count, sum = histogram(t, m, "ledger_cache_source_duration_seconds", "cache", "budgets")
+	count, sum = histogram(t, m, "ledger_cache_source_duration_seconds", "cache", "report")
 	assert.EqualValues(t, 1, count)
 	assert.InDelta(t, 0.005, sum, 1e-9)
 }
@@ -174,7 +174,7 @@ func TestDecoratorFeedsPrometheus(t *testing.T) {
 
 func TestTextExposition(t *testing.T) {
 	m := metrics.New()
-	m.Read("budgets", "miss")
+	m.Read("report", "miss")
 	err := testutil.GatherAndCompare(m.Registry(), strings.NewReader(`
 # HELP ledger_cache_invalidation_errors_total Записи, которые не смогли поднять ревизию пользователя (транзакция откатана, клиент получил ошибку).
 # TYPE ledger_cache_invalidation_errors_total counter

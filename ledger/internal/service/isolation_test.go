@@ -125,7 +125,7 @@ func TestCachedIsolatesUsers(t *testing.T) {
 	_, err = svc.AddTransaction(ctx, otherUser, domain.Transaction{Amount: 7, Category: "food", Date: day(10, 1)})
 	require.NoError(t, err)
 
-	// отчёты и бюджеты кешируются раздельно: ключ содержит пользователя и его ревизию
+	// отчёты разных пользователей кешируются раздельно: ключ содержит пользователя и его ревизию
 	a, err := svc.GetReportSummary(ctx, testUser, day(10, 1), day(10, 31))
 	require.NoError(t, err)
 	b, err := svc.GetReportSummary(ctx, otherUser, day(10, 1), day(10, 31))
@@ -139,8 +139,7 @@ func TestCachedIsolatesUsers(t *testing.T) {
 
 	budgetsB, err := svc.ListBudgets(ctx, otherUser)
 	require.NoError(t, err)
-	assert.Empty(t, budgetsB, "бюджет A не попадает в кеш B")
-	assert.True(t, fc.has(budgetsKey(otherUser, stk.rev(t, otherUser))))
+	assert.Empty(t, budgetsB, "бюджет A не виден B")
 
 	// запись пользователя A поднимает только его ревизию: отчёт B остаётся в кеше
 	revB := stk.rev(t, otherUser)

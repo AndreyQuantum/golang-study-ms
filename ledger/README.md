@@ -159,7 +159,8 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 | Ключ                                      | Что хранит         | TTL | Как устаревает |
 |-------------------------------------------|--------------------|-----|----------------|
 | `report:summary:<user>:r<ревизия>:<from>:<to>` | отчёт за интервал | 30s | запись поднимает ревизию пользователя: следующее чтение берёт другой ключ |
-| `budgets:<user>:r<ревизия>`               | список бюджетов    | 30s | так же |
+
+Список бюджетов (`ListBudgets`) не кешируется: измерение показало, что кеш не окупается (корневой README, раздел Redis, «Измерение»).
 
 **Ревизия пользователя** - счётчик в таблице `user_revisions` (`RevisionRepository`: `Bump` и `Get`; нет строки - 0). `SetBudget` (в `WithinTx`: `Upsert`, затем `Bump`),
 `AddTransaction` (после `Expenses.Add`) и импорт (через `AddTransaction`, ревизия растёт на число принятых) поднимают ее в той же транзакции, что и запись, последней операцией:
@@ -184,7 +185,7 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 
 | Метрика | Значения |
 |---------|----------|
-| `ledger_cache_reads_total{cache,result}` | `cache` - `report` или `budgets`; `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
+| `ledger_cache_reads_total{cache,result}` | `cache` - `report` (список бюджетов не кешируется); `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
 | `ledger_cache_writes_total{cache,result}` | `ok`, `error`, `bypass` (запись не пробовали после неудачного чтения или из-за паузы) |
 | `ledger_cache_invalidation_errors_total` | не удалось поднять ревизию, запись откатана |
 | `ledger_cache_revision_read_errors_total` | не удалось прочитать ревизию, ответ без кеша |

@@ -14,9 +14,8 @@ import (
 )
 
 const (
-	cacheTTL           = 30 * time.Second
-	budgetsCachePrefix = "budgets:"
-	reportKeyPrefix    = "report:summary:"
+	cacheTTL        = 30 * time.Second
+	reportKeyPrefix = "report:summary:"
 	// cacheOpTimeout ограничивает чтение и запись кеша в запросе: недоступный Redis не должен съедать таймаут запроса.
 	cacheOpTimeout = 300 * time.Millisecond
 	// cachePause - сколько кеш не используется после ошибки Redis: пока Redis недоступен, запросы идут сразу в базу,
@@ -26,8 +25,7 @@ const (
 
 // Виды кеша (метка cache в метриках) и результаты операций (метка result).
 const (
-	CacheReport  = "report"
-	CacheBudgets = "budgets"
+	CacheReport = "report"
 
 	ReadHit    = "hit"
 	ReadMiss   = "miss"
@@ -41,7 +39,7 @@ const (
 
 // CacheMetrics - счётчики кеша. Реализация на Prometheus лежит в internal/metrics, service о ней не знает.
 type CacheMetrics interface {
-	// Read считает чтение кеша (cache - CacheReport или CacheBudgets, result - Read*).
+	// Read считает чтение кеша (cache - CacheReport, result - Read*).
 	Read(cache, result string)
 	// Write считает запись в кеш (result - Write*).
 	Write(cache, result string)
@@ -53,7 +51,7 @@ type CacheMetrics interface {
 	CacheState(state int)
 	// Probe считает пробный запрос после паузы (result - Probe*).
 	Probe(result string)
-	// CacheOp - длительность выполненной операции с Redis (cache - CacheReport или CacheBudgets, op - OpGet или OpSet),
+	// CacheOp - длительность выполненной операции с Redis (cache - CacheReport, op - OpGet или OpSet),
 	// включая ошибки и таймауты. Пропущенные (bypass) операции не считаются.
 	CacheOp(cache, op string, d time.Duration)
 	// RevisionRead - длительность чтения ревизии из PostgreSQL.
@@ -129,8 +127,8 @@ func WithClock(now func() time.Time) CachedOption {
 	return func(c *cached) { c.now = now }
 }
 
-// NewCached кеширует отчёт (ключ report:summary:<user>:r<ревизия>:<from>:<to>) и список бюджетов
-// (ключ budgets:<user>:r<ревизия>) на 30 секунд.
+// NewCached кеширует отчёт (ключ report:summary:<user>:r<ревизия>:<from>:<to>) на 30 секунд. Список бюджетов не кешируется
+// (см. ListBudgets).
 //
 // Сброс кеша - через ревизию пользователя, а не удалением ключей. Ревизия лежит в PostgreSQL и растёт в той же транзакции,
 // что и запись (SetBudget, AddTransaction, импорт). Читатель сначала берёт ревизию N, потом считает отчёт, поэтому значение
@@ -151,10 +149,6 @@ func NewCached(inner Service, c Cache, revs domain.RevisionRepository, opts ...C
 func reportKey(userID int64, rev int64, from, to time.Time) string {
 	return reportKeyPrefix + strconv.FormatInt(userID, 10) + ":r" + strconv.FormatInt(rev, 10) + ":" +
 		from.UTC().Format(dateLayout) + ":" + to.UTC().Format(dateLayout)
-}
-
-func budgetsKey(userID int64, rev int64) string {
-	return budgetsCachePrefix + strconv.FormatInt(userID, 10) + ":r" + strconv.FormatInt(rev, 10)
 }
 
 // Записи Redis не трогают: новая ревизия делает старые ключи недостижимыми. Декоратор только считает ошибки Bump.
@@ -214,34 +208,10 @@ func clientGone(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// ListBudgets кеш не использует: измерение (README, раздел Redis, «Измерение») показало, что путь попадания (чтение ревизии
+// из PostgreSQL + GET) не быстрее самого списка из базы. Вызов идёт прямо в inner, без ревизии и Redis.
 func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
-	if err := domain.ValidateUserID(userID); err != nil {
-		return nil, err
-	}
-	g := s.admit(CacheBudgets)
-	defer g.end()
-	if g.bypass {
-		return source(s, CacheBudgets, func() ([]domain.Budget, error) { return s.Service.ListBudgets(ctx, userID) })
-	}
-	rev, ok := s.revision(ctx, userID)
-	if !ok {
-		return source(s, CacheBudgets, func() ([]domain.Budget, error) { return s.Service.ListBudgets(ctx, userID) })
-	}
-	key := budgetsKey(userID, rev)
-	var hit []domain.Budget
-	found, healthy := s.lookup(ctx, g, CacheBudgets, key, &hit)
-	if found {
-		for i := range hit {
-			hit[i].UserID = userID // в JSON кеша владельца нет: он уже в ключе
-		}
-		return hit, nil
-	}
-	budgets, err := source(s, CacheBudgets, func() ([]domain.Budget, error) { return s.Service.ListBudgets(ctx, userID) })
-	if err != nil {
-		return nil, err
-	}
-	s.store(ctx, CacheBudgets, key, budgets, healthy)
-	return budgets, nil
+	return s.Service.ListBudgets(ctx, userID)
 }
 
 func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to time.Time) (domain.ReportSummary, error) {
