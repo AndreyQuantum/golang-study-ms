@@ -31,6 +31,33 @@ type Service interface {
 	ImportTransactionsCSV(ctx context.Context, userID int64, data []byte, workers int) (domain.ImportSummary, error)
 }
 
+// ErrRevisionBump - сентинел для errors.Is: запись не смогла поднять ревизию пользователя. Транзакция при этом откатана,
+// данные не изменились. Кеш-декоратор считает такие ошибки ошибками инвалидации.
+var ErrRevisionBump = errors.New("bump user revision")
+
+// RevisionError - ошибка Bump ревизии внутри транзакции записи (errors.As). Unwrap отдаёт причину из хранилища.
+type RevisionError struct {
+	UserID int64
+	Err    error
+}
+
+func (e *RevisionError) Error() string {
+	return fmt.Sprintf("bump revision of user %d: %v", e.UserID, e.Err)
+}
+
+func (e *RevisionError) Unwrap() error { return e.Err }
+
+// Is делает errors.Is(err, ErrRevisionBump) истинным для любой *RevisionError.
+func (e *RevisionError) Is(target error) bool { return target == ErrRevisionBump }
+
+// bumpRevision поднимает ревизию пользователя; вызывать последней операцией транзакции записи.
+func bumpRevision(ctx context.Context, r domain.Repos, userID int64) error {
+	if err := r.Revisions.Bump(ctx, userID); err != nil {
+		return &RevisionError{UserID: userID, Err: err}
+	}
+	return nil
+}
+
 type service struct {
 	repos domain.Repos
 	tx    domain.TxManager
@@ -62,7 +89,14 @@ func (s *service) SetBudget(ctx context.Context, userID int64, b domain.Budget) 
 	if err := b.Validate(); err != nil {
 		return err
 	}
-	return s.repos.Budgets.Upsert(ctx, userID, b)
+	// Ревизия растёт в той же транзакции, что и запись: кеш отчётов и бюджетов берёт её в ключ (см. cached.go).
+	// Bump - последняя операция, чтобы блокировка строки ревизии держалась только до коммита.
+	return s.tx.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
+		if err := r.Budgets.Upsert(ctx, userID, b); err != nil {
+			return err
+		}
+		return bumpRevision(ctx, r, userID)
+	})
 }
 
 func (s *service) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget, error) {
@@ -75,7 +109,7 @@ func (s *service) ListBudgets(ctx context.Context, userID int64) ([]domain.Budge
 // AddTransaction проверяет правило "сумма по категории за календарный месяц (UTC) даты транзакции + новая сумма
 // <= лимит" и сохраняет расход.
 // Проверка и вставка идут в одной транзакции под блокировкой бюджета категории, поэтому параллельные
-// запросы не могут вместе превысить лимит. Запись расхода - последняя операция внутри транзакции.
+// запросы не могут вместе превысить лимит. Поднятие ревизии пользователя - последняя операция внутри транзакции.
 func (s *service) AddTransaction(ctx context.Context, userID int64, t domain.Transaction) (domain.Transaction, error) {
 	if err := domain.ValidateUserID(userID); err != nil {
 		return domain.Transaction{}, err
@@ -108,7 +142,11 @@ func (s *service) AddTransaction(ctx context.Context, userID int64, t domain.Tra
 			}
 		}
 		saved, err = r.Expenses.Add(ctx, userID, t)
-		return err
+		if err != nil {
+			return err
+		}
+		// Последняя операция: ревизия растёт только вместе с расходом, а её блокировка держится до коммита.
+		return bumpRevision(ctx, r, userID)
 	})
 	if err != nil {
 		return domain.Transaction{}, err

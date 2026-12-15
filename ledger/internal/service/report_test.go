@@ -146,7 +146,7 @@ func newProbe(t *testing.T, cats []string, mode probeMode, opts ...Option) (Serv
 	}
 	lg := newLockedLog()
 	opts = append([]Option{WithLogf(lg.logf)}, opts...)
-	return New(domain.Repos{Budgets: repos.Budgets, Expenses: p}, st, opts...), p, lg
+	return New(domain.Repos{Budgets: repos.Budgets, Expenses: p, Revisions: repos.Revisions}, st, opts...), p, lg
 }
 
 type reportResult struct {

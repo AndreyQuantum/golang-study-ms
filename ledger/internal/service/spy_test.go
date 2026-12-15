@@ -57,8 +57,9 @@ func (s *spy) service() Service { return New(s.repos(s.store.Repos()), s) }
 
 func (s *spy) repos(inner domain.Repos) domain.Repos {
 	return domain.Repos{
-		Budgets:  &spyBudgets{s: s, inner: inner.Budgets},
-		Expenses: &spyExpenses{s: s, inner: inner.Expenses},
+		Budgets:   &spyBudgets{s: s, inner: inner.Budgets},
+		Expenses:  &spyExpenses{s: s, inner: inner.Expenses},
+		Revisions: &spyRevisions{s: s, inner: inner.Revisions},
 	}
 }
 
@@ -135,4 +136,19 @@ func (r *spyExpenses) Categories(ctx context.Context, userID int64, from, to tim
 func (r *spyExpenses) SumByCategoryBetween(ctx context.Context, userID int64, c string, from, to time.Time) (domain.Money, error) {
 	r.s.record("Expenses.SumByCategoryBetween")
 	return r.inner.SumByCategoryBetween(ctx, userID, c, from, to)
+}
+
+type spyRevisions struct {
+	s     *spy
+	inner domain.RevisionRepository
+}
+
+func (r *spyRevisions) Bump(ctx context.Context, userID int64) error {
+	r.s.record("Revisions.Bump")
+	return r.inner.Bump(ctx, userID)
+}
+
+func (r *spyRevisions) Get(ctx context.Context, userID int64) (int64, error) {
+	r.s.record("Revisions.Get")
+	return r.inner.Get(ctx, userID)
 }

@@ -134,8 +134,9 @@ func TestAddTransactionIsAtomic(t *testing.T) {
 		{"Budgets.GetByCategoryForUpdate", true},
 		{"Expenses.SumByCategoryBetween", true},
 		{"Expenses.Add", true},
+		{"Revisions.Bump", true},
 	}
-	assert.Equal(t, want, sp.calls, "блокировка, затем сумма, затем вставка, всё внутри транзакции")
+	assert.Equal(t, want, sp.calls, "блокировка, сумма, вставка и поднятие ревизии, всё внутри транзакции, ревизия последней")
 }
 
 func TestAddTransactionWithoutBudgetStillInTx(t *testing.T) {
@@ -146,7 +147,7 @@ func TestAddTransactionWithoutBudgetStillInTx(t *testing.T) {
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	want := []call{{"Budgets.GetByCategoryForUpdate", true}, {"Expenses.Add", true}}
+	want := []call{{"Budgets.GetByCategoryForUpdate", true}, {"Expenses.Add", true}, {"Revisions.Bump", true}}
 	assert.Equal(t, want, sp.calls)
 }
 
