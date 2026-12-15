@@ -473,7 +473,7 @@ func TestCachedClientCancelIsNotCacheError(t *testing.T) {
 	assert.Equal(t, 1, m.write(CacheReport, WriteBypass))
 	assert.Zero(t, m.write(CacheReport, WriteError))
 	assert.Zero(t, m.read(CacheReport, ReadError))
-	assert.False(t, s.(*cached).paused(), "пауза не открывалась")
+	assert.Zero(t, s.(*cached).pausedUntil.Load(), "пауза не открывалась")
 }
 
 // TestCachedInterruptedImportRevisionMatchesAccepted: импорт, прерванный отменой после K принятых строк, поднял ревизию

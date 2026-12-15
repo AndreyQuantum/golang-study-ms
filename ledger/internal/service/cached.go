@@ -49,7 +49,32 @@ type CacheMetrics interface {
 	InvalidationError()
 	// RevisionReadError: ревизию прочитать не удалось, ответ отдан из базы без кеша.
 	RevisionReadError()
+	// CacheState сообщает состояние кеша при каждом переходе (State*).
+	CacheState(state int)
+	// Probe считает пробный запрос после паузы (result - Probe*).
+	Probe(result string)
+	// CacheOp - длительность выполненной операции с Redis (cache - CacheReport или CacheBudgets, op - OpGet или OpSet),
+	// включая ошибки и таймауты. Пропущенные (bypass) операции не считаются.
+	CacheOp(cache, op string, d time.Duration)
+	// RevisionRead - длительность чтения ревизии из PostgreSQL.
+	RevisionRead(d time.Duration)
+	// Source - длительность успешного расчёта из базы через inner (при промахе или в обход кеша).
+	Source(cache string, d time.Duration)
 }
+
+// Состояния кеша (значение gauge) и результаты пробного запроса (метка result), метка op операций Redis.
+const (
+	StateClosed  = 0 // кеш работает
+	StateOpen    = 1 // пауза после ошибки Redis
+	StateProbing = 2 // пауза истекла, идёт один пробный запрос
+
+	ProbeOK      = "ok"      // Redis ответил (попадание, промах или ошибка разбора): кеш снова работает
+	ProbeError   = "error"   // ошибка Redis или таймаут: пауза началась заново
+	ProbeAborted = "aborted" // вердикта нет (отмена клиентом, сбой до обращения к Redis): слот пробы свободен
+
+	OpGet = "get"
+	OpSet = "set"
+)
 
 type nopMetrics struct{}
 
@@ -57,6 +82,12 @@ func (nopMetrics) Read(string, string)  {}
 func (nopMetrics) Write(string, string) {}
 func (nopMetrics) InvalidationError()   {}
 func (nopMetrics) RevisionReadError()   {}
+
+func (nopMetrics) CacheState(int)                        {}
+func (nopMetrics) Probe(string)                          {}
+func (nopMetrics) CacheOp(string, string, time.Duration) {}
+func (nopMetrics) RevisionRead(time.Duration)            {}
+func (nopMetrics) Source(string, time.Duration)          {}
 
 // Cache - хранилище JSON с TTL (в проде Redis). Если оно недоступно, сервис работает без него.
 type Cache interface {
@@ -71,9 +102,14 @@ type cached struct {
 	ttl     time.Duration
 	metrics CacheMetrics
 	now     func() time.Time
-	// pausedUntil - момент (UnixNano), до которого кеш не используется после ошибки; 0 - пауза не открывалась.
-	// Состояние локально для реплики и безопасно для горутин.
+	// Состояние локально для реплики и безопасно для горутин, мьютекса на горячем пути нет.
+	// closed: pausedUntil == 0. open: pausedUntil != 0 и момент ещё не наступил. После этого момента первый запрос,
+	// выигравший CAS по probing, становится пробным (probing), остальные идут в обход, пока проба не вынесет вердикт.
+	//
+	// pausedUntil - момент (UnixNano), до которого кеш не используется после ошибки; 0 - кеш закрыт для паузы (работает).
 	pausedUntil atomic.Int64
+	// probing - пробный запрос идёт прямо сейчас.
+	probing atomic.Bool
 }
 
 // CachedOption настраивает декоратор кеша.
@@ -182,23 +218,25 @@ func (s *cached) ListBudgets(ctx context.Context, userID int64) ([]domain.Budget
 	if err := domain.ValidateUserID(userID); err != nil {
 		return nil, err
 	}
-	if s.bypassPaused(CacheBudgets) {
-		return s.Service.ListBudgets(ctx, userID)
+	g := s.admit(CacheBudgets)
+	defer g.end()
+	if g.bypass {
+		return source(s, CacheBudgets, func() ([]domain.Budget, error) { return s.Service.ListBudgets(ctx, userID) })
 	}
 	rev, ok := s.revision(ctx, userID)
 	if !ok {
-		return s.Service.ListBudgets(ctx, userID)
+		return source(s, CacheBudgets, func() ([]domain.Budget, error) { return s.Service.ListBudgets(ctx, userID) })
 	}
 	key := budgetsKey(userID, rev)
 	var hit []domain.Budget
-	found, healthy := s.lookup(ctx, CacheBudgets, key, &hit)
+	found, healthy := s.lookup(ctx, g, CacheBudgets, key, &hit)
 	if found {
 		for i := range hit {
 			hit[i].UserID = userID // в JSON кеша владельца нет: он уже в ключе
 		}
 		return hit, nil
 	}
-	budgets, err := s.Service.ListBudgets(ctx, userID)
+	budgets, err := source(s, CacheBudgets, func() ([]domain.Budget, error) { return s.Service.ListBudgets(ctx, userID) })
 	if err != nil {
 		return nil, err
 	}
@@ -213,21 +251,24 @@ func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to ti
 	if err := validateInterval(from, to); err != nil {
 		return domain.ReportSummary{}, err
 	}
-	if s.bypassPaused(CacheReport) {
-		return s.Service.GetReportSummary(ctx, userID, from, to)
+	g := s.admit(CacheReport)
+	defer g.end()
+	compute := func() (domain.ReportSummary, error) { return s.Service.GetReportSummary(ctx, userID, from, to) }
+	if g.bypass {
+		return source(s, CacheReport, compute)
 	}
 	// ревизия читается до расчёта отчёта: значение под ключом rN не старее N
 	rev, ok := s.revision(ctx, userID)
 	if !ok {
-		return s.Service.GetReportSummary(ctx, userID, from, to)
+		return source(s, CacheReport, compute)
 	}
 	key := reportKey(userID, rev, from, to)
 	var hit domain.ReportSummary
-	found, healthy := s.lookup(ctx, CacheReport, key, &hit)
+	found, healthy := s.lookup(ctx, g, CacheReport, key, &hit)
 	if found {
 		return hit, nil
 	}
-	report, err := s.Service.GetReportSummary(ctx, userID, from, to)
+	report, err := source(s, CacheReport, compute)
 	if err != nil {
 		return domain.ReportSummary{}, err
 	}
@@ -238,7 +279,9 @@ func (s *cached) GetReportSummary(ctx context.Context, userID int64, from, to ti
 // revision читает ревизию пользователя из базы. При ошибке кеш не используется: ответ берётся из inner.
 // Ошибка из-за отмены запроса клиентом сбоем хранилища не считается.
 func (s *cached) revision(ctx context.Context, userID int64) (int64, bool) {
+	start := time.Now()
 	rev, err := s.revs.Get(ctx, userID)
+	s.metrics.RevisionRead(time.Since(start))
 	if err != nil {
 		if ctx.Err() == nil {
 			s.metrics.RevisionReadError()
@@ -249,46 +292,111 @@ func (s *cached) revision(ctx context.Context, userID int64) (int64, bool) {
 	return rev, true
 }
 
-// bypassPaused: пока открыта пауза после ошибки Redis, кеш не используется вовсе, и ревизию из базы тоже не читаем,
-// чтобы не добавлять PostgreSQL лишний запрос как раз тогда, когда на него идут все чтения. Чтение и запись
-// считаются как bypass.
-func (s *cached) bypassPaused(kind string) bool {
-	if !s.paused() {
-		return false
+// source считает ответ из базы через inner и замеряет время успешных вызовов.
+func source[T any](s *cached, kind string, f func() (T, error)) (T, error) {
+	start := time.Now()
+	v, err := f()
+	if err == nil {
+		s.metrics.Source(kind, time.Since(start))
 	}
-	s.metrics.Read(kind, ReadBypass)
-	s.metrics.Write(kind, WriteBypass)
-	return true
+	return v, err
 }
 
-// paused сообщает, что после недавней ошибки Redis кеш не используется.
-func (s *cached) paused() bool {
-	return s.now().UnixNano() < s.pausedUntil.Load()
+// gate - допуск одного запроса к кешу. bypass: кеш не используется (пауза или идёт чужая проба), ревизию из базы
+// не читаем, чтобы не добавлять PostgreSQL лишний запрос как раз тогда, когда на него идут все чтения. Чтение и запись
+// считаются как bypass. probe: запрос выиграл право проверить Redis после паузы.
+type gate struct {
+	s       *cached
+	probe   bool
+	bypass  bool
+	settled bool // проба вынесла вердикт
+}
+
+// admit решает, как запрос работает с кешем. Если пауза истекла, ровно один запрос (выигравший CAS) становится пробным.
+func (s *cached) admit(kind string) *gate {
+	g := &gate{s: s}
+	until := s.pausedUntil.Load()
+	switch {
+	case until == 0:
+		return g // кеш работает
+	case s.now().UnixNano() < until:
+		g.bypass = true // пауза
+	case !s.probing.CompareAndSwap(false, true):
+		g.bypass = true // пауза истекла, но пробный запрос уже идёт
+	case s.pausedUntil.Load() == 0 || s.now().UnixNano() < s.pausedUntil.Load():
+		// пока выигрывали CAS, другая проба закрыла кеш или открыла паузу заново: этот запрос лишний
+		s.probing.Store(false)
+		g.bypass = s.pausedUntil.Load() != 0
+	default:
+		g.probe = true
+		s.metrics.CacheState(StateProbing)
+	}
+	if g.bypass {
+		s.metrics.Read(kind, ReadBypass)
+		s.metrics.Write(kind, WriteBypass)
+	}
+	return g
+}
+
+// end освобождает слот пробы всегда (defer): иначе кеш остался бы закрытым навсегда. Если вердикта не было
+// (отмена клиентом, сбой до обращения к Redis), пауза не продлевается и состояние возвращается в open.
+func (g *gate) end() {
+	if !g.probe {
+		return
+	}
+	if !g.settled {
+		g.s.metrics.Probe(ProbeAborted)
+		g.s.metrics.CacheState(StateOpen)
+	}
+	g.s.probing.Store(false)
+}
+
+// verdict выносит вердикт пробы: ok - кеш снова работает, иначе пауза начинается заново (openPause).
+func (g *gate) verdict(key string, err error) {
+	if !g.probe || g.settled {
+		return
+	}
+	g.settled = true
+	if err == nil {
+		g.s.pausedUntil.Store(0)
+		g.s.metrics.Probe(ProbeOK)
+		g.s.metrics.CacheState(StateClosed)
+		slog.Info("cache: probe succeeded, cache enabled again")
+		return
+	}
+	g.s.metrics.Probe(ProbeError)
+	g.s.openPause(key, err, true)
 }
 
 // openPause открывает паузу после ошибки Redis; Warn пишется один раз при открытии, а не на каждый запрос.
-func (s *cached) openPause(key string, err error) {
+// Ошибка обычного запроса не продлевает уже открытую паузу и не перебивает идущую пробу (probe - вердикт самой пробы).
+func (s *cached) openPause(key string, err error, probe bool) {
 	now := s.now()
-	if now.UnixNano() < s.pausedUntil.Load() {
-		return // уже открыта другим запросом
+	if !probe && (s.probing.Load() || now.UnixNano() < s.pausedUntil.Load()) {
+		return // уже открыта другим запросом или решает проба
 	}
 	s.pausedUntil.Store(now.Add(cachePause).UnixNano())
+	s.metrics.CacheState(StateOpen)
 	slog.Warn("cache: Redis error, cache disabled for a while", "pause", cachePause, "key", key, "err", err)
 }
 
 // lookup читает ключ из кеша не дольше cacheOpTimeout. found - попадание; healthy=false, если кеш не ответил (ошибка,
 // таймаут или пауза): тогда запись результата в него не пробуют, чтобы недоступный Redis не задерживал ответ дважды.
-func (s *cached) lookup(ctx context.Context, kind, key string, dst any) (found, healthy bool) {
-	if s.paused() {
+// Для пробного запроса результат чтения - вердикт.
+func (s *cached) lookup(ctx context.Context, g *gate, kind, key string, dst any) (found, healthy bool) {
+	if !g.probe && s.pausedUntil.Load() != 0 { // пауза открылась, пока запрос шёл
 		s.metrics.Read(kind, ReadBypass)
 		return false, false
 	}
 	cctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
 	defer cancel()
+	start := time.Now()
 	found, err := s.cache.GetJSON(cctx, key, dst)
+	s.metrics.CacheOp(kind, OpGet, time.Since(start))
 	switch {
 	case isDecodeError(err):
 		// испорченное или несовместимое значение - промах: кеш жив, результат из базы перезапишет ключ
+		g.verdict(key, nil)
 		s.metrics.Read(kind, ReadError)
 		slog.Warn("cache: decode error, treating as miss", "key", key, "err", err)
 		return false, true
@@ -300,13 +408,19 @@ func (s *cached) lookup(ctx context.Context, kind, key string, dst any) (found, 
 	case err != nil:
 		s.metrics.Read(kind, ReadError)
 		slog.Warn("cache: read error, falling back to database", "key", key, "err", err)
-		s.openPause(key, err)
+		if g.probe {
+			g.verdict(key, err)
+		} else {
+			s.openPause(key, err, false)
+		}
 		return false, false
 	case found:
+		g.verdict(key, nil)
 		s.metrics.Read(kind, ReadHit)
 		slog.Debug("cache hit", "key", key)
 		return true, true
 	default:
+		g.verdict(key, nil)
 		s.metrics.Read(kind, ReadMiss)
 		slog.Debug("cache miss", "key", key)
 		return false, true
@@ -322,7 +436,7 @@ func isDecodeError(err error) bool {
 
 // store пишет результат в кеш; healthy=false (чтение не удалось или пауза) - запись не пробуется.
 func (s *cached) store(ctx context.Context, kind, key string, v any, healthy bool) {
-	if !healthy || s.paused() {
+	if !healthy || s.pausedUntil.Load() != 0 {
 		s.metrics.Write(kind, WriteBypass)
 		return
 	}
@@ -333,7 +447,10 @@ func (s *cached) store(ctx context.Context, kind, key string, v any, healthy boo
 	}
 	cctx, cancel := context.WithTimeout(ctx, cacheOpTimeout)
 	defer cancel()
-	if err := s.cache.SetJSON(cctx, key, v, s.ttl); err != nil {
+	start := time.Now()
+	err := s.cache.SetJSON(cctx, key, v, s.ttl)
+	s.metrics.CacheOp(kind, OpSet, time.Since(start))
+	if err != nil {
 		if ctx.Err() != nil { // отмена во время SET
 			s.metrics.Write(kind, WriteBypass)
 			slog.Debug("cache: write interrupted by request context", "key", key, "err", err)
@@ -341,7 +458,7 @@ func (s *cached) store(ctx context.Context, kind, key string, v any, healthy boo
 		}
 		s.metrics.Write(kind, WriteError)
 		slog.Warn("cache: write error", "key", key, "err", err)
-		s.openPause(key, err)
+		s.openPause(key, err, false)
 		return
 	}
 	s.metrics.Write(kind, WriteOK)

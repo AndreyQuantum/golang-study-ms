@@ -95,10 +95,16 @@ type fakeMetrics struct {
 	reads, writes map[string]int // ключ "<cache>/<result>"
 	invalidations int
 	revErrors     int
+	state         []int          // переходы состояния кеша по порядку
+	probes        map[string]int // результаты проб
+	ops           map[string]int // ключ "<cache>/<op>": число замеров CacheOp
+	opTotal       time.Duration
+	revReads      int
+	sources       map[string]int // ключ - вид кеша: число замеров Source
 }
 
 func newFakeMetrics() *fakeMetrics {
-	return &fakeMetrics{reads: map[string]int{}, writes: map[string]int{}}
+	return &fakeMetrics{reads: map[string]int{}, writes: map[string]int{}, probes: map[string]int{}, ops: map[string]int{}, sources: map[string]int{}}
 }
 
 func (m *fakeMetrics) Read(cache, result string) {
@@ -123,6 +129,55 @@ func (m *fakeMetrics) RevisionReadError() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.revErrors++
+}
+
+func (m *fakeMetrics) CacheState(state int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = append(m.state, state)
+}
+
+func (m *fakeMetrics) Probe(result string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.probes[result]++
+}
+
+func (m *fakeMetrics) CacheOp(cache, op string, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ops[cache+"/"+op]++
+	m.opTotal += d
+}
+
+func (m *fakeMetrics) RevisionRead(time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revReads++
+}
+
+func (m *fakeMetrics) Source(cache string, _ time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sources[cache]++
+}
+
+func (m *fakeMetrics) probe(result string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.probes[result]
+}
+
+func (m *fakeMetrics) op(cache, op string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ops[cache+"/"+op]
+}
+
+func (m *fakeMetrics) states() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]int(nil), m.state...)
 }
 
 func (m *fakeMetrics) read(cache, result string) int {
