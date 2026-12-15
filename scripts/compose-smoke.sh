@@ -126,7 +126,9 @@ $DC config --quiet || { fail "docker compose config"; exit 1; }
 
 echo "== 1. сборка образов из корня репозитория"
 STARTED=1
-if $DC build >/dev/null; then ok "образы ledger, auth, gateway"; else fail "docker compose build"; exit 1; fi
+BUILD_LOG=$(mktemp)
+if $DC build >"$BUILD_LOG" 2>&1; then ok "образы ledger, auth, gateway"; else tail -50 "$BUILD_LOG"; fail "docker compose build"; rm -f "$BUILD_LOG"; exit 1; fi
+rm -f "$BUILD_LOG"
 
 echo "== 2. стенд: db, redis, ledger, auth, gateway"
 $DC up -d || { fail "docker compose up -d"; exit 1; }

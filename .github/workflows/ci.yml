@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 
-# Новый коммит в PR отменяет устаревший прогон; на main прогоны идут по очереди и не отменяются.
+# Новый коммит в PR отменяет устаревший прогон; на main идущий прогон не прерывается, но из ожидающих выполняется только последний.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

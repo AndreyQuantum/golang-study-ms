@@ -21,7 +21,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3000, c.n)
 	assert.Equal(t, 8, c.conc)
-	assert.Equal(t, methodBudgets, c.method)
+	assert.Equal(t, methodReport, c.method)
 	assert.Equal(t, "2026-01-01", c.from.Format(dateLayout))
 	assert.False(t, c.seed)
 }
@@ -59,34 +59,34 @@ func TestParseFlagsErrors(t *testing.T) {
 
 const sample = `# HELP ledger_cache_reads_total x
 # TYPE ledger_cache_reads_total counter
-ledger_cache_reads_total{cache="budgets",result="hit"} 90
-ledger_cache_reads_total{cache="budgets",result="miss"} 10
-ledger_cache_reads_total{cache="report",result="hit"} 5
+ledger_cache_reads_total{cache="report",result="hit"} 90
+ledger_cache_reads_total{cache="report",result="miss"} 10
+ledger_cache_reads_total{cache="other",result="hit"} 5
 # HELP ledger_cache_source_duration_seconds x
 # TYPE ledger_cache_source_duration_seconds histogram
-ledger_cache_source_duration_seconds_bucket{cache="budgets",le="0.001"} 0
-ledger_cache_source_duration_seconds_bucket{cache="budgets",le="0.002"} 50
-ledger_cache_source_duration_seconds_bucket{cache="budgets",le="0.004"} 100
-ledger_cache_source_duration_seconds_bucket{cache="budgets",le="+Inf"} 100
-ledger_cache_source_duration_seconds_sum{cache="budgets"} 0.25
-ledger_cache_source_duration_seconds_count{cache="budgets"} 100
-ledger_cache_source_duration_seconds_bucket{cache="report",le="0.001"} 1
-ledger_cache_source_duration_seconds_bucket{cache="report",le="0.002"} 1
-ledger_cache_source_duration_seconds_bucket{cache="report",le="0.004"} 1
-ledger_cache_source_duration_seconds_bucket{cache="report",le="+Inf"} 1
-ledger_cache_source_duration_seconds_sum{cache="report"} 0.0005
-ledger_cache_source_duration_seconds_count{cache="report"} 1
+ledger_cache_source_duration_seconds_bucket{cache="report",le="0.001"} 0
+ledger_cache_source_duration_seconds_bucket{cache="report",le="0.002"} 50
+ledger_cache_source_duration_seconds_bucket{cache="report",le="0.004"} 100
+ledger_cache_source_duration_seconds_bucket{cache="report",le="+Inf"} 100
+ledger_cache_source_duration_seconds_sum{cache="report"} 0.25
+ledger_cache_source_duration_seconds_count{cache="report"} 100
+ledger_cache_source_duration_seconds_bucket{cache="other",le="0.001"} 1
+ledger_cache_source_duration_seconds_bucket{cache="other",le="0.002"} 1
+ledger_cache_source_duration_seconds_bucket{cache="other",le="0.004"} 1
+ledger_cache_source_duration_seconds_bucket{cache="other",le="+Inf"} 1
+ledger_cache_source_duration_seconds_sum{cache="other"} 0.0005
+ledger_cache_source_duration_seconds_count{cache="other"} 1
 `
 
 func TestParseMetricsHistAndCounter(t *testing.T) {
 	s, err := parseMetrics(strings.NewReader(sample))
 	require.NoError(t, err)
 
-	assert.EqualValues(t, 90, s.counter("ledger_cache_reads_total", map[string]string{"cache": "budgets", "result": "hit"}))
+	assert.EqualValues(t, 90, s.counter("ledger_cache_reads_total", map[string]string{"cache": "report", "result": "hit"}))
 	assert.EqualValues(t, 95, s.counter("ledger_cache_reads_total", map[string]string{"result": "hit"}), "метки фильтруют по подмножеству")
 	assert.EqualValues(t, 0, s.counter("нет_такой", nil))
 
-	h := s.hist("ledger_cache_source_duration_seconds", map[string]string{"cache": "budgets"})
+	h := s.hist("ledger_cache_source_duration_seconds", map[string]string{"cache": "report"})
 	assert.EqualValues(t, 100, h.count)
 	assert.InDelta(t, 0.0025, h.mean(), 1e-12)
 	assert.InDelta(t, 0.002, h.quantile(0.5), 1e-12, "половина наблюдений в бакете до 2 мс")
@@ -164,7 +164,12 @@ func TestSeedAndMeasureInMemory(t *testing.T) {
 		require.NoError(t, measure(context.Background(), svc, cfg, fake, &out))
 		assert.Contains(t, out.String(), "успешно 40, ошибок 0")
 		assert.Contains(t, out.String(), "клиент (end-to-end)")
-		assert.Contains(t, out.String(), "source (расчёт из базы)")
+		if m == methodReport {
+			assert.Contains(t, out.String(), "source (расчёт из базы)")
+		} else {
+			assert.Contains(t, out.String(), "мимо кеша")
+			assert.NotContains(t, out.String(), "source (расчёт из базы)")
+		}
 	}
 	assert.Equal(t, 4, scrapes, "по два снимка метрик на прогон")
 }

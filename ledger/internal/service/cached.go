@@ -342,8 +342,9 @@ func (g *gate) verdict(key string, err error) {
 // Ошибка обычного запроса не продлевает уже открытую паузу и не перебивает идущую пробу (probe - вердикт самой пробы).
 func (s *cached) openPause(key string, err error, probe bool) {
 	now := s.now()
-	if !probe && (s.probing.Load() || now.UnixNano() < s.pausedUntil.Load()) {
-		return // уже открыта другим запросом или решает проба
+	until := s.pausedUntil.Load()
+	if !probe && until != 0 && (s.probing.Load() || now.UnixNano() < until) {
+		return // уже открыта другим запросом или проба ещё не вынесла вердикт; после вердикта ok (until == 0) ошибка открывает паузу
 	}
 	s.pausedUntil.Store(now.Add(cachePause).UnixNano())
 	s.metrics.CacheState(StateOpen)
@@ -377,10 +378,10 @@ func (s *cached) lookup(ctx context.Context, g *gate, kind, key string, dst any)
 		return false, false
 	case err != nil:
 		s.metrics.Read(kind, ReadError)
-		slog.Warn("cache: read error, falling back to database", "key", key, "err", err)
 		if g.probe {
-			g.verdict(key, err)
+			g.verdict(key, err) // Warn об ошибке пробы и новой паузе пишет openPause, один раз
 		} else {
+			slog.Warn("cache: read error, falling back to database", "key", key, "err", err)
 			s.openPause(key, err, false)
 		}
 		return false, false

@@ -89,7 +89,7 @@ func (s *service) SetBudget(ctx context.Context, userID int64, b domain.Budget) 
 	if err := b.Validate(); err != nil {
 		return err
 	}
-	// Ревизия растёт в той же транзакции, что и запись: кеш отчётов и бюджетов берёт её в ключ (см. cached.go).
+	// Ревизия растёт в той же транзакции, что и запись: кеш отчёта берёт её в ключ (см. cached.go).
 	// Bump - последняя операция, чтобы блокировка строки ревизии держалась только до коммита.
 	return s.tx.WithinTx(ctx, func(ctx context.Context, r domain.Repos) error {
 		if err := r.Budgets.Upsert(ctx, userID, b); err != nil {

@@ -1,7 +1,7 @@
-// Команда loadbench - нагрузка на gRPC ledger и снятие метрик кеша: помогает ответить, окупается ли кеш бюджетов и отчёта.
+// Команда loadbench - нагрузка на gRPC ledger и снятие метрик кеша: помогает ответить, окупается ли кеш отчёта (кеш бюджетов убран по итогам замера, ListBudgets идёт мимо кеша).
 //
 // Что делает: при -seed засевает данные пользователя (бюджеты и траты за период), затем шлёт -n запросов
-// (методы budgets или report) в -c параллельных потоках после прогрева, снимает GET /metrics до и после прогона и
+// (методы report или budgets; у budgets гистограмм кеша нет) в -c параллельных потоках после прогрева, снимает GET /metrics до и после прогона и
 // печатает клиентские задержки (среднее, p50, p95, p99 по точной выборке) и по приращению гистограмм
 // ledger_cache_* среднее (sum/count) и p50/p95 (оценка по бакетам): чтение ревизии, GET и SET в Redis, расчёт из базы (source),
 // а также приращение счётчиков чтений кеша (hit, miss, bypass, error): по ним видно, в каком режиме прошёл прогон.
@@ -64,7 +64,7 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	fs.IntVar(&c.n, "n", 3000, "число измеряемых запросов")
 	fs.IntVar(&c.conc, "c", 8, "параллельность")
 	fs.IntVar(&c.warmup, "warmup", 200, "число прогревочных запросов до замера")
-	fs.StringVar(&c.method, "method", methodBudgets, "метод: budgets или report")
+	fs.StringVar(&c.method, "method", methodReport, "метод: report (с гистограммами кеша) или budgets (кеша нет, только клиентские задержки)")
 	fs.StringVar(&from, "from", "2026-01-01", "начало периода отчёта и засева (YYYY-MM-DD)")
 	fs.StringVar(&to, "to", "2026-03-31", "конец периода отчёта и засева (YYYY-MM-DD)")
 	fs.BoolVar(&c.seed, "seed", false, "засеять данные пользователя и выйти (повторный засев добавляет траты ещё раз)")
@@ -239,8 +239,6 @@ func ms(sec float64) string {
 
 // report печатает итоги прогона.
 func report(out io.Writer, cfg config, lat []time.Duration, errs int64, elapsed time.Duration, before, after snapshot) {
-	cacheName := cfg.method
-	cache := map[string]string{"cache": cacheName}
 	fmt.Fprintf(out, "метод %s, пользователь %d, запросов %d (успешно %d, ошибок %d), параллельность %d, %.2f c, %.0f запросов/с\n",
 		cfg.method, cfg.userID, cfg.n, len(lat), errs, cfg.conc, elapsed.Seconds(), float64(len(lat))/elapsed.Seconds())
 
@@ -253,10 +251,19 @@ func report(out io.Writer, cfg config, lat []time.Duration, errs int64, elapsed 
 		ms((total / time.Duration(len(s))).Seconds()), ms(percentile(s, 0.5).Seconds()),
 		ms(percentile(s, 0.95).Seconds()), ms(percentile(s, 0.99).Seconds()))
 
+	if cfg.method == methodBudgets {
+		fmt.Fprintln(out, "\nListBudgets идёт мимо кеша (кеш бюджетов убран, замер - в README и коммите c097c33): гистограмм и счётчиков кеша у него нет, выше только клиентские задержки")
+		return
+	}
+
+	cacheName := cfg.method
+	cache := map[string]string{"cache": cacheName}
+	counts := map[string]float64{}
 	fmt.Fprintf(out, "\nсчётчики чтений кеша за прогон (cache=%s):", cacheName)
 	for _, r := range []string{"hit", "miss", "error", "bypass"} {
 		l := map[string]string{"cache": cacheName, "result": r}
-		fmt.Fprintf(out, " %s=%.0f", r, after.counter("ledger_cache_reads_total", l)-before.counter("ledger_cache_reads_total", l))
+		counts[r] = after.counter("ledger_cache_reads_total", l) - before.counter("ledger_cache_reads_total", l)
+		fmt.Fprintf(out, " %s=%.0f", r, counts[r])
 	}
 	fmt.Fprintln(out)
 
@@ -279,8 +286,11 @@ func report(out io.Writer, cfg config, lat []time.Duration, errs int64, elapsed 
 		fmt.Fprintf(out, "  %-26s %7d  %9s  %9s  %9s\n", r.name, h.count, ms(h.mean()), ms(h.quantile(0.5)), ms(h.quantile(0.95)))
 	}
 	rev, get := hs["ревизия (PostgreSQL)"], hs["GET Redis"]
-	if rev.count > 0 && get.count > 0 {
+	switch {
+	case rev.count > 0 && get.count > 0 && counts["hit"] > 0 && counts["error"] == 0:
 		fmt.Fprintf(out, "\nпуть попадания: ревизия + GET, среднее %s мс\n", ms(rev.mean()+get.mean()))
+	case get.count > 0:
+		fmt.Fprintln(out, "\nнет попаданий без ошибок: путь попадания не измерен (GET в гистограмме - только пробы или ошибки)")
 	}
 	if src := hs["source (расчёт из базы)"]; src.count > 0 {
 		fmt.Fprintf(out, "source, среднее %s мс\n", ms(src.mean()))

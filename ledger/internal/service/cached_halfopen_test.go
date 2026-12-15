@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -85,11 +86,16 @@ func TestHalfOpenSingleProbe(t *testing.T) {
 			assert.Equal(t, 180.30, r.Total)
 		}()
 	}
-	<-gc.entered // проба дошла до Redis и висит
+	select {
+	case <-gc.entered: // проба дошла до Redis и висит
+	case <-time.After(5 * time.Second):
+		t.Fatal("проба не дошла до Redis")
+	}
 	require.Eventually(t, func() bool { return f.m.read(CacheReport, ReadBypass) == n-1 }, 5*time.Second, time.Millisecond,
 		"остальные запросы проходят мимо висящей пробы")
 	assert.Equal(t, int32(1), gc.gets.Load(), "во время пробы Redis трогает только она")
 	assert.Equal(t, StateProbing, f.lastState())
+	assert.Equal(t, 1, f.m.revisionReads(), "ревизию во время пробы читает только она")
 	assert.Equal(t, n-1, f.m.write(CacheReport, WriteBypass))
 
 	close(gc.release)
@@ -208,4 +214,75 @@ func TestCacheDurationsRecorded(t *testing.T) {
 	assert.Equal(t, 3, f.m.op(CacheReport, OpGet))
 	assert.Equal(t, 3, f.m.revReads)
 	assert.Equal(t, 3, f.m.sources[CacheReport])
+}
+
+// Неудачная проба пишет ровно один Warn (о паузе), а не два.
+func TestHalfOpenFailedProbeSingleWarn(t *testing.T) {
+	fc := newFakeCache()
+	fc.getErrTo(errors.New("redis still down"))
+	f := newHalfOpenFixture(t, fc, nil)
+	buf := captureLog(t)
+
+	_, err := f.report(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(buf.String(), "level=WARN"), buf.String())
+}
+
+// Проба с промахом и ошибкой SET открывает паузу: слот пробы ещё занят, но вердикт уже вынесен.
+func TestHalfOpenProbeSetErrorOpensPause(t *testing.T) {
+	fc := newFakeCache()
+	fc.setErrTo(errors.New("redis set failed"))
+	f := newHalfOpenFixture(t, fc, nil)
+
+	_, err := f.report(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, f.clock.Now().Add(cachePause).UnixNano(), f.c.pausedUntil.Load())
+	assert.Equal(t, StateOpen, f.lastState())
+
+	gets, _ := fc.ops()
+	_, err = f.report(context.Background())
+	require.NoError(t, err)
+	gets2, _ := fc.ops()
+	assert.Equal(t, gets, gets2, "следующий запрос идёт в обход без GET")
+}
+
+// setGateCache держит SET, пока тест не закроет release.
+type setGateCache struct {
+	*fakeCache
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *setGateCache) SetJSON(ctx context.Context, key string, v any, ttl time.Duration) error {
+	c.entered <- struct{}{}
+	<-c.release
+	return c.fakeCache.SetJSON(ctx, key, v, ttl)
+}
+
+// Пока проба после вердикта ok висит на SET, ошибка GET у параллельного closed-запроса открывает паузу.
+func TestHalfOpenParallelErrorDuringProbeTail(t *testing.T) {
+	sc := &setGateCache{fakeCache: newFakeCache(), entered: make(chan struct{}, 10), release: make(chan struct{})}
+	f := newHalfOpenFixture(t, sc, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = f.report(context.Background())
+	}()
+	select {
+	case <-sc.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("проба не дошла до SET")
+	}
+	require.Zero(t, f.c.pausedUntil.Load(), "вердикт ok вынесен")
+	require.True(t, f.c.probing.Load(), "слот пробы ещё занят")
+
+	sc.getErrTo(errors.New("redis down"))
+	_, err := f.report(context.Background()) // closed-запрос: GET падает
+	require.NoError(t, err)
+	assert.NotZero(t, f.c.pausedUntil.Load(), "пауза открылась, несмотря на идущий хвост пробы")
+	assert.Equal(t, StateOpen, f.lastState())
+
+	close(sc.release)
+	<-done
 }

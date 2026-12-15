@@ -174,6 +174,12 @@ func (m *fakeMetrics) op(cache, op string) int {
 	return m.ops[cache+"/"+op]
 }
 
+func (m *fakeMetrics) revisionReads() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.revReads
+}
+
 func (m *fakeMetrics) states() []int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
