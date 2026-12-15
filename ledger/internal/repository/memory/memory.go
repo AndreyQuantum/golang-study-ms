@@ -24,12 +24,13 @@ type Store struct {
 	mu       sync.Mutex
 	budgets  map[budgetKey]domain.Budget
 	expenses []domain.Transaction
+	revs     map[int64]int64
 }
 
 var _ domain.TxManager = (*Store)(nil)
 
 func New() *Store {
-	return &Store{budgets: map[budgetKey]domain.Budget{}}
+	return &Store{budgets: map[budgetKey]domain.Budget{}, revs: map[int64]int64{}}
 }
 
 // Repos возвращает репозитории для вызовов вне транзакции: каждый метод сам берёт mutex.
@@ -39,8 +40,9 @@ func (s *Store) Repos() domain.Repos {
 
 func (s *Store) repos(locked bool) domain.Repos {
 	return domain.Repos{
-		Budgets:  &budgetRepo{s: s, locked: locked},
-		Expenses: &expenseRepo{s: s, locked: locked},
+		Budgets:   &budgetRepo{s: s, locked: locked},
+		Expenses:  &expenseRepo{s: s, locked: locked},
+		Revisions: &revisionRepo{s: s, locked: locked},
 	}
 }
 
@@ -217,4 +219,26 @@ func (r *expenseRepo) SumByCategoryBetween(ctx context.Context, userID int64, ca
 		sum += domain.MoneyFromFloat(t.Amount)
 	}
 	return sum, nil
+}
+
+type revisionRepo struct {
+	s      *Store
+	locked bool
+}
+
+func (r *revisionRepo) Bump(ctx context.Context, userID int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer r.s.lock(r.locked)()
+	r.s.revs[userID]++
+	return nil
+}
+
+func (r *revisionRepo) Get(ctx context.Context, userID int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	defer r.s.lock(r.locked)()
+	return r.s.revs[userID], nil
 }

@@ -36,7 +36,7 @@ func (s *Store) Repos() domain.Repos {
 }
 
 func reposOn(q dbtx) domain.Repos {
-	return domain.Repos{Budgets: &budgetRepo{q: q}, Expenses: &expenseRepo{q: q}}
+	return domain.Repos{Budgets: &budgetRepo{q: q}, Expenses: &expenseRepo{q: q}, Revisions: &revisionRepo{q: q}}
 }
 
 // WithinTx выполняет fn в одной транзакции БД (READ COMMITTED). Ошибка fn откатывает транзакцию

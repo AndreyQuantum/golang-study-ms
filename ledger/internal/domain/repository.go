@@ -44,10 +44,22 @@ type ExpenseRepository interface {
 	SumByCategoryBetween(ctx context.Context, userID int64, category string, from, to time.Time) (Money, error)
 }
 
+// RevisionRepository - ревизия данных пользователя. Кеш отчётов кладёт ревизию в ключ, поэтому любая запись,
+// меняющая отчёт или бюджеты, должна поднимать ревизию в той же транзакции.
+type RevisionRepository interface {
+	// Bump увеличивает ревизию пользователя на 1 (первая запись создаёт ревизию 1). Вызывать только внутри
+	// TxManager.WithinTx последней операцией записи: блокировка строки ревизии держится до конца транзакции,
+	// а так параллельные записи одного пользователя ждут друг друга только на коммите.
+	Bump(ctx context.Context, userID int64) error
+	// Get возвращает текущую ревизию пользователя, 0 если записей ещё не было.
+	Get(ctx context.Context, userID int64) (int64, error)
+}
+
 // Repos - набор репозиториев, привязанных к одному контексту хранения (пулу или транзакции).
 type Repos struct {
-	Budgets  BudgetRepository
-	Expenses ExpenseRepository
+	Budgets   BudgetRepository
+	Expenses  ExpenseRepository
+	Revisions RevisionRepository
 }
 
 // TxManager выполняет группу операций атомарно.

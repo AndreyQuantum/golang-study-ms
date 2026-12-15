@@ -18,7 +18,7 @@ import (
 )
 
 // latestVersion - номер последней встроенной миграции.
-const latestVersion = 4
+const latestVersion = 5
 
 func TestMigrateBadDatabase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -50,8 +50,8 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	}
 	tables, after := schemaSnapshot(t, pool)
 	assert.EqualValues(t, latestVersion, after)
-	assert.Subset(t, tables, []string{"budgets", "expenses", "goose_db_version"})
-	assert.Contains(t, buf.String(), "migrations: database is up to date (version 4)")
+	assert.Subset(t, tables, []string{"budgets", "expenses", "goose_db_version", "user_revisions"})
+	assert.Contains(t, buf.String(), "migrations: database is up to date (version 5)")
 }
 
 // TestMigrateFreshDatabase применяет миграции к новой пустой базе рядом с тестовой и удаляет её после теста.
@@ -73,7 +73,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	dsn := u.String()
 
 	require.NoError(t, Migrate(ctx, dsn))
-	assert.Contains(t, buf.String(), "migrations: applied 4, version 4")
+	assert.Contains(t, buf.String(), "migrations: applied 5, version 5")
 	require.NoError(t, Migrate(ctx, dsn), "повторный запуск ничего не делает")
 
 	fresh, err := db.Open(ctx, dsn)
@@ -81,7 +81,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	t.Cleanup(func() { _ = fresh.Close() })
 	tables, version := schemaSnapshot(t, fresh)
 	assert.EqualValues(t, latestVersion, version)
-	assert.Equal(t, []string{"budgets", "expenses", "goose_db_version"}, tables)
+	assert.Equal(t, []string{"budgets", "expenses", "goose_db_version", "user_revisions"}, tables)
 	assertSchemaWorks(t, fresh)
 }
 
