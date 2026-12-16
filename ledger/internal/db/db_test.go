@@ -2,11 +2,12 @@ package db
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testenv"
 )
 
 func clearEnv(t *testing.T) {
@@ -69,10 +70,7 @@ func TestOpenUnreachable(t *testing.T) {
 }
 
 func TestOpenPoolSettings(t *testing.T) {
-	dsn := os.Getenv("LEDGER_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("LEDGER_TEST_DATABASE_URL is not set")
-	}
+	dsn := testenv.Env(t, "LEDGER_TEST_DATABASE_URL")
 	pool, err := Open(context.Background(), dsn)
 	require.NoError(t, err)
 	defer func() { _ = pool.Close() }()

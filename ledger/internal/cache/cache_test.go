@@ -53,6 +53,28 @@ func TestConfigFromEnv(t *testing.T) {
 	})
 }
 
+func TestConfigFromEnvBudgetsCache(t *testing.T) {
+	for v, want := range map[string]bool{
+		"": false, "off": false, "OFF": false, "false": false, "0": false,
+		"on": true, "ON": true, "true": true, "True": true, "1": true, " on ": true,
+	} {
+		t.Run("value "+v, func(t *testing.T) {
+			t.Setenv("LEDGER_CACHE_BUDGETS", v)
+			cfg, err := ConfigFromEnv()
+			require.NoError(t, err)
+			assert.Equal(t, want, cfg.BudgetsCache)
+		})
+	}
+	for _, v := range []string{"yes", "2", "enabled", "onn"} {
+		t.Run("bad "+v, func(t *testing.T) {
+			t.Setenv("LEDGER_CACHE_BUDGETS", v)
+			_, err := ConfigFromEnv()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "LEDGER_CACHE_BUDGETS")
+		})
+	}
+}
+
 func TestPingUnreachable(t *testing.T) {
 	c := New(Config{Addr: "127.0.0.1:1"})
 	t.Cleanup(func() { _ = c.Close() })

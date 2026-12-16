@@ -1,7 +1,7 @@
 # Ledger
 
 Учёт транзакций и бюджетов по категориям - отдельный gRPC-сервис `ledger.v1.LedgerService` (`cmd/ledger`, порт 50051). Данные хранятся в PostgreSQL,
-отчёты и список бюджетов кешируются в Redis на 30 секунд (ключ содержит ревизию пользователя из PostgreSQL), метрики кеша отдаёт HTTP `GET /metrics`. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
+отчёты кешируются в Redis на 30 секунд (ключ содержит ревизию пользователя из PostgreSQL; кеш списка бюджетов есть, но выключен по умолчанию, `LEDGER_CACHE_BUDGETS=on`), метрики кеша отдаёт HTTP `GET /metrics`. Код разложен по слоям (domain, repository, service, app) и транспорту gRPC
 (`internal/grpcserver`, `internal/grpcconv`). Наружу модуль отдаёт публичные пакеты: корневой `ledger` (только контракт: интерфейс `Service`, типы, ошибки, `CheckValid`, `LoadBudgets`),
 сгенерированный код `api/ledgerv1` (сам контракт - [proto/ledger/v1/ledger.proto](../proto/ledger/v1/ledger.proto) в корне репозитория), gRPC-клиент `ledgerclient`, которым пользуется `gateway`,
 `ledgerapp` (фабрики с БД) и `ledgertest` (сервис в памяти для тестов). Фабрики вынесены из корневого пакета, чтобы gateway, импортирующий `ledger`, не получал транзитивно
@@ -11,6 +11,7 @@
 |-----------|------------|
 | `cmd/ledger` | gRPC-сервер: `ledger.v1.LedgerService`, `grpc.health.v1.Health`, reflection; `-migrate` применяет миграции до старта |
 | `cmd/healthcheck` | проверка `grpc.health.v1` для healthcheck контейнеров ledger и auth: код выхода 0 - `SERVING` |
+| `cmd/loadbench` | нагрузка на gRPC ledger и снятие `/metrics`: средние и p50/p95 по гистограммам кеша и клиентские задержки (корневой README, раздел Redis, «Измерение») |
 | `cmd/demo` | демо-программа ранних ДЗ: работает с PostgreSQL и Redis напрямую через `ledgerapp.New`, без gRPC, с уровнем логов `debug` по умолчанию (видны hit/miss); бюджеты загружает `ledger.LoadBudgets` из `budgets.json` |
 
 ## PostgreSQL и Redis
@@ -69,6 +70,7 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 | `REDIS_ADDR`     | `localhost:6379` | адрес Redis                                                |
 | `REDIS_DB`       | `0`          | номер базы Redis                                               |
 | `REDIS_PASSWORD` | пусто        | пароль Redis, если нужен (в compose задаётся тем же `REDIS_PASSWORD` из `.env`) |
+| `LEDGER_CACHE_BUDGETS` | `off`  | кеш списка бюджетов: `on`/`off`, `true`/`false`, `1`/`0`; неверное значение - ошибка старта; режим пишется в лог при старте (`budgets list cache: on/off`) |
 
 ## Запуск
 
@@ -159,7 +161,9 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 | Ключ                                      | Что хранит         | TTL | Как устаревает |
 |-------------------------------------------|--------------------|-----|----------------|
 | `report:summary:<user>:r<ревизия>:<from>:<to>` | отчёт за интервал | 30s | запись поднимает ревизию пользователя: следующее чтение берёт другой ключ |
-| `budgets:<user>:r<ревизия>`               | список бюджетов    | 30s | так же |
+| `budgets:<user>:r<ревизия>`               | список бюджетов (только при `LEDGER_CACHE_BUDGETS=on`) | 30s | так же |
+
+Кеш списка бюджетов (`ListBudgets`) выключен по умолчанию: замер показал, что на текущих объёмах он не окупается (корневой README, раздел Redis, «Измерение»). Выключенный `ListBudgets` идёт прямо в базу, без чтения ревизии и Redis. `LEDGER_CACHE_BUDGETS=on` включает его (опция декоратора `service.WithBudgetsCache`), тогда он работает как кеш отчёта: ревизия, пауза, half-open и метрики с `cache="budgets"`.
 
 **Ревизия пользователя** - счётчик в таблице `user_revisions` (`RevisionRepository`: `Bump` и `Get`; нет строки - 0). `SetBudget` (в `WithinTx`: `Upsert`, затем `Bump`),
 `AddTransaction` (после `Expenses.Add`) и импорт (через `AddTransaction`, ревизия растёт на число принятых) поднимают ее в той же транзакции, что и запись, последней операцией:
@@ -173,9 +177,7 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 поэтому схема работает на нескольких репликах ledger и в Redis Cluster. Цена - один запрос к PostgreSQL по первичному ключу на каждое чтение и несколько ревизий одного отчёта в Redis
 не дольше 30 секунд. Если ревизию прочитать не удалось, ответ идёт из PostgreSQL без кеша (`ledger_cache_revision_read_errors_total`).
 
-**Ошибки Redis и пауза.** Ошибки Redis только логируются (Warn) и считаются, запрос выполняется напрямую через PostgreSQL. После ошибки сети или таймаута при `GET` или `SET` кеш не используется
-`cachePause` = 2 секунды (простой breaker): чтение и запись не пробуются (`bypass` в метриках), запросы не ждут таймаут Redis. Состояние локально для процесса, время берётся из часов, которые
-подменяет `WithClock` в тестах. Ошибка декодирования значения и отмена контекста клиентом паузу не открывают; предупреждение о паузе пишется один раз. Если отчёта в кеше нет,
+**Ошибки Redis и пауза.** Ошибки Redis только логируются (Warn) и считаются, запрос выполняется напрямую через PostgreSQL. После ошибки сети или таймаута при `GET` или `SET` кеш открывается на `cachePause` = 2 секунды (простой breaker): чтение и запись не пробуются (`bypass` в метриках), ревизия не читается, запросы не ждут таймаут Redis. Когда пауза истекла, кеш не открывается для всех сразу (half-open): ровно один запрос (выигравший CAS по флагу `probing`) становится пробным и обращается к Redis, остальные, пока проба идёт, работают как в паузе. Успешная проба (hit, miss или ошибка декодирования значения) закрывает паузу, ошибка или таймаут Redis открывают её заново (Warn один раз). Отмена клиентом или сбой до обращения к Redis вердикта не дают: слот пробы освобождается (`defer`), паузу это не продлевает, следующий запрос сам станет пробным. Состояние хранится на `atomic`, мьютекса на горячем пути нет; оно локально для процесса, время берётся из часов, которые подменяет `WithClock` в тестах. Ошибка декодирования значения и отмена контекста клиентом паузу не открывают; предупреждение о паузе пишется один раз. Если отчёта в кеше нет,
 он считается конкурентно: список категорий (`SELECT DISTINCT`), затем горутина на категорию под `sync.WaitGroup` (не больше 8 одновременных запросов); подробности - в разделе
 [Отчёт](#отчёт). Отменённый расчёт (таймаут, отключение клиента) в кеш не пишется.
 
@@ -184,10 +186,17 @@ grpcurl -plaintext -d '{"user_id":1,"transactions":[{"amount":10,"category":"е�
 
 | Метрика | Значения |
 |---------|----------|
-| `ledger_cache_reads_total{cache,result}` | `cache` - `report` или `budgets`; `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
+| `ledger_cache_reads_total{cache,result}` | `cache` - `report` или `budgets` (серии `budgets` растут только при `LEDGER_CACHE_BUDGETS=on`); `result` - `hit`, `miss`, `error` (Redis, таймаут, повреждённое значение), `bypass` (пауза) |
 | `ledger_cache_writes_total{cache,result}` | `ok`, `error`, `bypass` (запись не пробовали после неудачного чтения или из-за паузы) |
 | `ledger_cache_invalidation_errors_total` | не удалось поднять ревизию, запись откатана |
 | `ledger_cache_revision_read_errors_total` | не удалось прочитать ревизию, ответ без кеша |
+| `ledger_cache_state` | состояние кеша (gauge): 0 - работает, 1 - пауза после ошибки Redis, 2 - идёт пробный запрос |
+| `ledger_cache_probes_total{result}` | пробные запросы после паузы: `ok` (кеш снова работает), `error` (пауза заново), `aborted` (вердикта нет, слот свободен) |
+| `ledger_cache_op_duration_seconds{cache,op}` | гистограмма времени `GET` и `SET` в Redis (`op` - `get`, `set`); только выполненные операции, без `bypass`, включая ошибки и таймауты |
+| `ledger_cache_revision_read_duration_seconds` | гистограмма времени чтения ревизии из PostgreSQL |
+| `ledger_cache_source_duration_seconds{cache}` | гистограмма времени расчёта из базы при промахе или в обход кеша; только успешные вызовы |
+
+Бакеты всех гистограмм одни: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500 мс.
 
 ## Слои и зависимости
 
@@ -437,7 +446,11 @@ CSV: `domain/csv_test.go` (формат, BOM, заголовок, пустые �
 `service/cached_pause_test.go` (пауза после ошибки на подменённых часах, метрики), `service/revision_test.go`, контракт `RevisionRepository` в `repotest` (memory и pg),
 `cache/cache_test.go` на miniredis, `app` - на PostgreSQL и miniredis, `internal/metrics` (счётчики через `prometheus/testutil`), `cmd/ledger` (`/metrics`, `LEDGER_METRICS_ADDR`, `LOG_LEVEL`).
 
-Тесты на настоящем Redis (`cache/cache_redis_test.go`, `service` - `TestCachedRealRedisPausedServer`) пропускаются без `LEDGER_TEST_REDIS_ADDR`: проверяют `GET`/`SET`/TTL и `CLIENT PAUSE`
+Half-open и гистограммы: `service/cached_halfopen_test.go` (при 20 параллельных запросах после паузы идёт ровно один `GET`; успешная проба закрывает кеш, неудачная открывает паузу заново, отменённая и проба без вердикта освобождают слот; запись длительностей), `internal/metrics/metrics_test.go` (состояние, пробы, гистограммы в реестре и в текстовом выводе).
+
+Строгий режим и CI. Без окружения интеграционные тесты пропускаются, чтобы `go test ./...` работал на чистой машине. Если задана `LEDGER_TEST_REQUIRE_INTEGRATION=1`, отсутствие `LEDGER_TEST_DATABASE_URL` или `LEDGER_TEST_REDIS_ADDR` проваливает тесты, а `testdb.Main` завершает прогон пакета с кодом 1 (`internal/testenv`: `Strict`, `SkipOrFail`, `Env`). Тесты самого режима (`testenv`, `testdb`, `redistest`) запускают тестовый бинарь подпроцессом и проверяют: без режима `SKIP` и код 0, с режимом `FAIL` и код 1. В [CI](../.github/workflows/ci.yml) режим включён.
+
+Тесты на настоящем Redis (`cache/cache_redis_test.go`, `service` - `TestCachedRealRedisPausedServer`) пропускаются без `LEDGER_TEST_REDIS_ADDR` (в строгом режиме падают): проверяют `GET`/`SET`/TTL и `CLIENT PAUSE`
 (клиент возвращает ошибку не дольше 300 мс, декоратор отвечает из PostgreSQL и открывает паузу). Из-за `CLIENT PAUSE` пакеты берут общий файловый замок (`internal/redistest`) и работают в базе 14:
 `LEDGER_TEST_REDIS_ADDR=127.0.0.1:6379 go test ./internal/cache ./internal/service`.
 Миграции: `app/migrate_test.go` проверяет идемпотентность на тестовой базе и применяет миграции к временной пустой базе (`CREATE DATABASE`, после теста `DROP`).

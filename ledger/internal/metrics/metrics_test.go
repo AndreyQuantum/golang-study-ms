@@ -10,6 +10,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,6 +25,12 @@ var day = func(d int) time.Time { return time.Date(2026, 10, d, 0, 0, 0, 0, time
 
 // counter достаёт значение серии из реестра; если серии нет, тест падает.
 func counter(t *testing.T, m *metrics.Metrics, name string, labels ...string) float64 {
+	t.Helper()
+	return find(t, m, name, labels...).GetCounter().GetValue()
+}
+
+// find возвращает серию с заданными метками.
+func find(t *testing.T, m *metrics.Metrics, name string, labels ...string) *dto.Metric {
 	t.Helper()
 	families, err := m.Registry().Gather()
 	require.NoError(t, err)
@@ -48,11 +55,11 @@ func counter(t *testing.T, m *metrics.Metrics, name string, labels ...string) fl
 					continue metric
 				}
 			}
-			return mt.GetCounter().GetValue()
+			return mt
 		}
 	}
 	t.Fatalf("серия %s%v не найдена", name, labels)
-	return 0
+	return nil
 }
 
 func TestSeriesExistFromStart(t *testing.T) {
@@ -69,6 +76,16 @@ func TestSeriesExistFromStart(t *testing.T) {
 			assert.Contains(t, text, `ledger_cache_writes_total{cache="`+c+`",result="`+r+`"} 0`)
 		}
 	}
+	for _, r := range []string{"ok", "error", "aborted"} {
+		assert.Contains(t, text, `ledger_cache_probes_total{result="`+r+`"} 0`)
+	}
+	assert.Contains(t, text, "ledger_cache_state 0")
+	for _, op := range []string{"get", "set"} {
+		assert.Contains(t, text, `ledger_cache_op_duration_seconds_count{cache="budgets",op="`+op+`"} 0`)
+	}
+	assert.Contains(t, text, `ledger_cache_source_duration_seconds_count{cache="report"} 0`)
+	assert.Contains(t, text, "ledger_cache_revision_read_duration_seconds_count 0")
+	assert.Contains(t, text, `ledger_cache_op_duration_seconds_bucket{cache="report",op="get",le="0.0001"} 0`)
 	assert.Contains(t, text, "ledger_cache_invalidation_errors_total 0")
 	assert.Contains(t, text, "ledger_cache_revision_read_errors_total 0")
 	assert.Contains(t, text, "go_goroutines", "Go-коллектор подключён")
@@ -87,6 +104,40 @@ func TestMetricsMethods(t *testing.T) {
 	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_writes_total", "cache", "budgets", "result", "error"))
 	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_invalidation_errors_total"))
 	assert.EqualValues(t, 2, counter(t, m, "ledger_cache_revision_read_errors_total"))
+}
+
+func TestStateProbesAndDurations(t *testing.T) {
+	m := metrics.New()
+	m.CacheState(service.StateProbing)
+	m.Probe(service.ProbeAborted)
+	m.CacheOp("report", "get", 2*time.Millisecond)
+	m.CacheOp("report", "get", 3*time.Millisecond)
+	m.RevisionRead(time.Millisecond)
+	m.Source("budgets", 5*time.Millisecond)
+	assert.EqualValues(t, 2, gauge(t, m, "ledger_cache_state"))
+	assert.EqualValues(t, 1, counter(t, m, "ledger_cache_probes_total", "result", "aborted"))
+	assert.Equal(t, 4, testutil.CollectAndCount(m.Registry(), "ledger_cache_op_duration_seconds"), "новых серий не появилось")
+	count, sum := histogram(t, m, "ledger_cache_op_duration_seconds", "cache", "report", "op", "get")
+	assert.EqualValues(t, 2, count)
+	assert.InDelta(t, 0.005, sum, 1e-9)
+	count, sum = histogram(t, m, "ledger_cache_revision_read_duration_seconds")
+	assert.EqualValues(t, 1, count)
+	assert.Positive(t, sum)
+	count, sum = histogram(t, m, "ledger_cache_source_duration_seconds", "cache", "budgets")
+	assert.EqualValues(t, 1, count)
+	assert.InDelta(t, 0.005, sum, 1e-9)
+}
+
+// gauge и histogram достают значения серий из реестра.
+func gauge(t *testing.T, m *metrics.Metrics, name string) float64 {
+	t.Helper()
+	return find(t, m, name).GetGauge().GetValue()
+}
+
+func histogram(t *testing.T, m *metrics.Metrics, name string, labels ...string) (uint64, float64) {
+	t.Helper()
+	h := find(t, m, name, labels...).GetHistogram()
+	return h.GetSampleCount(), h.GetSampleSum()
 }
 
 // TestDecoratorFeedsPrometheus: декоратор на настоящих метриках: miss, hit, ошибка Redis и пауза видны в счётчиках.

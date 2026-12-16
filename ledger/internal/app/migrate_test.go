@@ -15,6 +15,7 @@ import (
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/db"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testdb"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testenv"
 )
 
 // latestVersion - номер последней встроенной миграции.
@@ -62,7 +63,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 
 	name := fmt.Sprintf("ledger_migrate_%d", time.Now().UnixNano())
 	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
-		t.Skipf("нельзя создать временную базу: %v", err)
+		testenv.SkipOrFail(t, fmt.Sprintf("нельзя создать временную базу: %v", err))
 	}
 	t.Cleanup(func() {
 		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)

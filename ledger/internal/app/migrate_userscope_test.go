@@ -14,6 +14,7 @@ import (
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/db"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testdb"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testenv"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/migrations"
 )
 
@@ -24,7 +25,7 @@ func TestMigration00003KeepsDataAndRollsBack(t *testing.T) {
 	ctx := context.Background()
 	name := fmt.Sprintf("ledger_userscope_%d", time.Now().UnixNano())
 	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
-		t.Skipf("нельзя создать временную базу: %v", err)
+		testenv.SkipOrFail(t, fmt.Sprintf("нельзя создать временную базу: %v", err))
 	}
 	t.Cleanup(func() {
 		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)
@@ -85,7 +86,7 @@ func TestMigration00004AmountPositive(t *testing.T) {
 	ctx := context.Background()
 	name := fmt.Sprintf("ledger_amountpos_%d", time.Now().UnixNano())
 	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
-		t.Skipf("нельзя создать временную базу: %v", err)
+		testenv.SkipOrFail(t, fmt.Sprintf("нельзя создать временную базу: %v", err))
 	}
 	t.Cleanup(func() {
 		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)
@@ -133,7 +134,7 @@ func TestMigration00005UserRevisions(t *testing.T) {
 	ctx := context.Background()
 	name := fmt.Sprintf("ledger_revisions_%d", time.Now().UnixNano())
 	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
-		t.Skipf("нельзя создать временную базу: %v", err)
+		testenv.SkipOrFail(t, fmt.Sprintf("нельзя создать временную базу: %v", err))
 	}
 	t.Cleanup(func() {
 		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)

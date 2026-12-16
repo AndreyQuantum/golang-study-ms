@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/db"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testenv"
 )
 
 const (
@@ -20,10 +21,14 @@ const (
 	lockKey = 0x68773801
 )
 
-// Main - тело TestMain для пакетов с БД-тестами. Без LEDGER_TEST_DATABASE_URL просто запускает тесты.
+// Main - тело TestMain для пакетов с БД-тестами. Без LEDGER_TEST_DATABASE_URL просто запускает тесты (БД-тесты пропустятся), а в строгом режиме завершается с ошибкой.
 func Main(m *testing.M) {
 	dsn := os.Getenv(envURL)
 	if dsn == "" {
+		if testenv.Strict() {
+			fmt.Fprintf(os.Stderr, "testdb: %s не задана, а строгий режим %s включён: тесты нельзя пропускать\n", envURL, testenv.EnvRequire)
+			os.Exit(1)
+		}
 		os.Exit(m.Run())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -51,13 +56,10 @@ func Main(m *testing.M) {
 	os.Exit(code)
 }
 
-// Open возвращает пул к тестовой БД с пустыми таблицами. Без LEDGER_TEST_DATABASE_URL пропускает тест.
+// Open возвращает пул к тестовой БД с пустыми таблицами. Без LEDGER_TEST_DATABASE_URL пропускает тест, а в строгом режиме проваливает.
 func Open(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv(envURL)
-	if dsn == "" {
-		t.Skip(envURL + " is not set")
-	}
+	dsn := testenv.Env(t, envURL)
 	pool, err := db.Open(context.Background(), dsn)
 	if err != nil {
 		t.Fatalf("open test database: %v", err)

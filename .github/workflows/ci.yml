@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Минимальные права: workflow только читает код.
+permissions:
+  contents: read
+
+# Новый коммит в PR отменяет устаревший прогон; на main идущий прогон не прерывается, но из ожидающих выполняется только последний.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Версия goose та же, что в Makefile (GOOSE).
+  GOOSE: github.com/pressly/goose/v3/cmd/goose@v3.30.2
+  TEST_DB_URL: postgres://postgres:postgres@127.0.0.1:5432/cashapp_test?sslmode=disable
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cashapp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cashapp_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Строгий режим: если окружения для интеграционных тестов нет, они падают, а не пропускаются молча.
+      LEDGER_TEST_REQUIRE_INTEGRATION: "1"
+      AUTH_TEST_REQUIRE_INTEGRATION: "1"
+      LEDGER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/cashapp_test?sslmode=disable
+      AUTH_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/cashapp_test?sslmode=disable
+      LEDGER_TEST_REDIS_ADDR: 127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ledger/go.mod
+          cache-dependency-path: |
+            ledger/go.sum
+            auth/go.sum
+            gateway/go.sum
+            hw1/go.sum
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l ledger auth gateway hw1)
+          if [ -n "$out" ]; then
+            echo "Не отформатированы (gofmt -w):"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: go vet
+        run: |
+          for m in ledger auth gateway hw1; do
+            echo "== $m"
+            (cd "$m" && go vet ./...)
+          done
+
+      - name: Миграции тестовой базы (goose)
+        run: |
+          (cd ledger && go run "$GOOSE" -dir migrations postgres "$TEST_DB_URL" up)
+          (cd auth && GOOSE_TABLE=auth_goose_db_version go run "$GOOSE" -dir migrations postgres "$TEST_DB_URL" up)
+
+      - name: go test
+        run: |
+          for m in ledger auth gateway hw1; do
+            echo "== $m"
+            (cd "$m" && go test -count=1 ./...)
+          done
+
+      - name: go test -race (ledger)
+        run: cd ledger && go test -race -count=1 ./...
+
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сквозная проверка стенда docker compose
+        run: bash scripts/compose-smoke.sh

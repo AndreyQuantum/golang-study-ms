@@ -17,6 +17,7 @@ P=finalsmoke
 # переменные окружения приоритетнее файла .env, поэтому рабочий .env (если есть) на проверку не влияет
 export DB_PORT=15432 REDIS_PORT=16379 GATEWAY_PORT=18080 LEDGER_PORT=15051 AUTH_PORT=15052 LEDGER_METRICS_PORT=19090
 export LEDGER_LOG_LEVEL=debug   # hit/miss кеша пишутся на уровне Debug
+export LEDGER_CACHE_BUDGETS=off # стенд с кешем списка бюджетов по умолчанию выключен; рабочий .env на это не влияет
 export REQUEST_TIMEOUT=5s JWT_TTL=1h
 # учетные данные БД и пароль Redis тоже фиксированы: иначе их подтянул бы рабочий .env, а psql ниже ходит как postgres/cashapp
 export POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres POSTGRES_DB=cashapp REDIS_PASSWORD=
@@ -126,7 +127,9 @@ $DC config --quiet || { fail "docker compose config"; exit 1; }
 
 echo "== 1. сборка образов из корня репозитория"
 STARTED=1
-if $DC build >/dev/null; then ok "образы ledger, auth, gateway"; else fail "docker compose build"; exit 1; fi
+BUILD_LOG=$(mktemp)
+if $DC build >"$BUILD_LOG" 2>&1; then ok "образы ledger, auth, gateway"; else tail -50 "$BUILD_LOG"; fail "docker compose build"; rm -f "$BUILD_LOG"; exit 1; fi
+rm -f "$BUILD_LOG"
 
 echo "== 2. стенд: db, redis, ledger, auth, gateway"
 $DC up -d || { fail "docker compose up -d"; exit 1; }
@@ -271,6 +274,19 @@ http "второй: трата 900 в категории smoke (у первог�
 TOKEN=$TOKEN1
 http "первый: бюджеты без изменений" 200 GET /api/budgets
 contains "первый: лимит smoke по-прежнему 500" '{"category":"smoke","limit":500}' "$BODY"
+# кеш списка бюджетов выключен по умолчанию: GET /api/budgets шёл в базу, без чтения кеша и без ключей budgets: в Redis
+contains "лог ledger: кеш бюджетов выключен" "budgets list cache: off" "$($DC logs ledger 2>&1)"
+bseries=$(curl -s "http://127.0.0.1:${LEDGER_METRICS_PORT}/metrics" | grep -c '^ledger_cache_reads_total{cache="budgets"')
+[ "$bseries" -eq 4 ] && ok "метрики: все 4 серии cache=budgets на месте" || fail "метрики: серий cache=budgets $bseries из 4 (метрика переименована или /metrics недоступен)"
+bsum=0
+for r in hit miss error bypass; do bsum=$((bsum + $(metric "ledger_cache_reads_total{cache=\"budgets\",result=\"$r\"}"))); done
+[ "$bsum" -eq 0 ] && ok "метрики: кеш бюджетов не читался (cache=budgets, все результаты 0)" || fail "метрики: кеш бюджетов читался ($bsum чтений) при LEDGER_CACHE_BUDGETS=off"
+if [ "$($DC exec -T redis redis-cli ping 2>/dev/null | tr -d '\r')" = "PONG" ]; then
+  bkeys=$($DC exec -T redis redis-cli --scan --pattern 'budgets:*' | tr -d '\r')
+  [ -z "$bkeys" ] && ok "Redis: ключей budgets:* нет" || fail "Redis: есть ключи budgets:* ($bkeys)"
+else
+  fail "Redis: redis-cli ping не ответил PONG, ключи budgets:* не проверены"
+fi
 http "первый: транзакции без чужой траты" 200 GET /api/transactions
 case "$BODY" in *'"amount":900'*) fail "первый видит транзакцию второго" ;; *) ok "первый не видит транзакции второго" ;; esac
 

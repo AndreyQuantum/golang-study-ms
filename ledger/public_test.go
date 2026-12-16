@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/AndreyQuantum/golang-study-ms/ledger"
+	"github.com/AndreyQuantum/golang-study-ms/ledger/internal/testenv"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgerapp"
 	"github.com/AndreyQuantum/golang-study-ms/ledger/ledgertest"
 )
@@ -244,10 +245,7 @@ func TestMigrateWithBadDatabase(t *testing.T) {
 }
 
 func TestMigrateIsIdempotent(t *testing.T) {
-	dsn := os.Getenv("LEDGER_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("LEDGER_TEST_DATABASE_URL is not set")
-	}
+	dsn := testenv.Env(t, "LEDGER_TEST_DATABASE_URL")
 	t.Setenv("DATABASE_URL", dsn)
 	require.NoError(t, ledgerapp.Migrate(context.Background()), "база уже мигрирована: повторный Migrate без ошибок")
 	require.NoError(t, ledgerapp.Migrate(context.Background()))

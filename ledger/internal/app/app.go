@@ -50,7 +50,7 @@ func Open(ctx context.Context) (*App, error) {
 	cfg, err := cache.ConfigFromEnv()
 	if err != nil {
 		_ = pool.Close()
-		return nil, fmt.Errorf("redis config: %w", err)
+		return nil, fmt.Errorf("cache config: %w", err)
 	}
 	// Redis - только кеш: без него сервис работает с базой, а клиент сам подключится, когда Redis появится.
 	c := cache.New(cfg)
@@ -63,7 +63,13 @@ func Open(ctx context.Context) (*App, error) {
 	st := pg.New(pool)
 	repos := st.Repos()
 	m := metrics.New()
-	svc := service.NewCached(service.New(repos, st), c, repos.Revisions, service.WithMetrics(m))
+	if cfg.BudgetsCache {
+		log.Printf("budgets list cache: on (LEDGER_CACHE_BUDGETS)")
+	} else {
+		log.Printf("budgets list cache: off (default, set LEDGER_CACHE_BUDGETS=on to enable)")
+	}
+	svc := service.NewCached(service.New(repos, st), c, repos.Revisions,
+		service.WithMetrics(m), service.WithBudgetsCache(cfg.BudgetsCache))
 
 	var once sync.Once
 	closeFn := func() error {

@@ -117,7 +117,7 @@ func TestCachePauseSkipsRevisionRead(t *testing.T) {
 	m := newFakeMetrics()
 	clock := newFakeClock()
 	revs := &countingRevisions{RevisionRepository: stk.revs}
-	svc := NewCached(stk.svc, fc, revs, WithMetrics(m), WithClock(clock.Now))
+	svc := newCachedBudgets(stk.svc, fc, revs, WithMetrics(m), WithClock(clock.Now))
 	fc.getErrTo(errors.New("redis down"))
 
 	_, err := svc.GetReportSummary(context.Background(), testUser, day(10, 1), day(10, 10)) // открывает паузу
@@ -154,7 +154,7 @@ func (r *countingRevisions) Get(ctx context.Context, userID int64) (int64, error
 func TestCacheClientCancelDoesNotOpenPause(t *testing.T) {
 	f := newPauseFixture(t)
 	cc := &hangingGetCache{}
-	svc := NewCached(f.stk.svc, cc, ctxFreeRevisions{f.stk.revs}, WithMetrics(f.m), WithClock(f.clock.Now))
+	svc := newCachedBudgets(f.stk.svc, cc, ctxFreeRevisions{f.stk.revs}, WithMetrics(f.m), WithClock(f.clock.Now))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

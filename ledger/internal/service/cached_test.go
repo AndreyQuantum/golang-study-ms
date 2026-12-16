@@ -95,10 +95,16 @@ type fakeMetrics struct {
 	reads, writes map[string]int // ключ "<cache>/<result>"
 	invalidations int
 	revErrors     int
+	state         []int          // переходы состояния кеша по порядку
+	probes        map[string]int // результаты проб
+	ops           map[string]int // ключ "<cache>/<op>": число замеров CacheOp
+	opTotal       time.Duration
+	revReads      int
+	sources       map[string]int // ключ - вид кеша: число замеров Source
 }
 
 func newFakeMetrics() *fakeMetrics {
-	return &fakeMetrics{reads: map[string]int{}, writes: map[string]int{}}
+	return &fakeMetrics{reads: map[string]int{}, writes: map[string]int{}, probes: map[string]int{}, ops: map[string]int{}, sources: map[string]int{}}
 }
 
 func (m *fakeMetrics) Read(cache, result string) {
@@ -123,6 +129,61 @@ func (m *fakeMetrics) RevisionReadError() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.revErrors++
+}
+
+func (m *fakeMetrics) CacheState(state int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = append(m.state, state)
+}
+
+func (m *fakeMetrics) Probe(result string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.probes[result]++
+}
+
+func (m *fakeMetrics) CacheOp(cache, op string, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ops[cache+"/"+op]++
+	m.opTotal += d
+}
+
+func (m *fakeMetrics) RevisionRead(time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revReads++
+}
+
+func (m *fakeMetrics) Source(cache string, _ time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sources[cache]++
+}
+
+func (m *fakeMetrics) probe(result string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.probes[result]
+}
+
+func (m *fakeMetrics) op(cache, op string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ops[cache+"/"+op]
+}
+
+func (m *fakeMetrics) revisionReads() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.revReads
+}
+
+func (m *fakeMetrics) states() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]int(nil), m.state...)
 }
 
 func (m *fakeMetrics) read(cache, result string) int {
@@ -187,7 +248,13 @@ func seededStack(t *testing.T) stack {
 
 // cached оборачивает сервис стека декоратором; inner можно подменить (счётчики, задержки).
 func (s stack) cached(inner Service, c Cache, opts ...CachedOption) Service {
-	return NewCached(inner, c, s.revs, opts...)
+	return newCachedBudgets(inner, c, s.revs, opts...)
+}
+
+// newCachedBudgets - NewCached с включённым кешем бюджетов: большинство тестов проверяют оба вида кеша.
+// Выключенный режим (по умолчанию) проверяют TestCachedListBudgetsBypassesCache и тесты через NewCached напрямую.
+func newCachedBudgets(inner Service, c Cache, revs domain.RevisionRepository, opts ...CachedOption) Service {
+	return NewCached(inner, c, revs, append([]CachedOption{WithBudgetsCache(true)}, opts...)...)
 }
 
 // rev - текущая ревизия пользователя в хранилище.
@@ -314,6 +381,44 @@ func TestCachedReportSummaryKeyPerInterval(t *testing.T) {
 
 	assert.Equal(t, 2, inner.reportCalls)
 	assert.Len(t, fc.data, 2)
+}
+
+// TestCachedListBudgetsBypassesCache: кеш бюджетов по умолчанию выключен (WithBudgetsCache не задан, README, «Измерение»):
+// ListBudgets идёт прямо в inner, без чтения ревизии и без обращений к Redis, а новый лимит виден сразу.
+// WithBudgetsCache(false) ведёт себя так же.
+func TestCachedListBudgetsBypassesCache(t *testing.T) {
+	for name, opts := range map[string][]CachedOption{"по умолчанию": nil, "явно выключен": {WithBudgetsCache(false)}} {
+		t.Run(name, func(t *testing.T) {
+			captureLog(t)
+			fc := newFakeCache()
+			m := newFakeMetrics()
+			stk := newStack()
+			inner := &countingService{Service: stk.svc}
+			revs := &countingRevisions{RevisionRepository: stk.revs}
+			s := NewCached(inner, fc, revs, append([]CachedOption{WithMetrics(m)}, opts...)...)
+			ctx := context.Background()
+
+			require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100}))
+			for range 2 {
+				got, err := s.ListBudgets(ctx, testUser)
+				require.NoError(t, err)
+				assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 100}}, got)
+			}
+			assert.Equal(t, 2, inner.budgetCalls, "каждый вызов идёт в inner")
+			assert.Zero(t, revs.gets, "ревизия не читается")
+			gets, sets := fc.ops()
+			assert.Zero(t, gets+sets, "Redis не трогается")
+			assert.Zero(t, m.read(CacheBudgets, ReadMiss)+m.read(CacheBudgets, ReadBypass)+m.read(CacheBudgets, ReadHit))
+
+			require.NoError(t, s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 200}))
+			got, err := s.ListBudgets(ctx, testUser)
+			require.NoError(t, err)
+			assert.Equal(t, []domain.Budget{{UserID: testUser, Category: "food", Limit: 200}}, got, "новый лимит виден сразу")
+
+			_, err = s.ListBudgets(ctx, 0)
+			assert.Error(t, err, "идентификатор пользователя проверяет inner")
+		})
+	}
 }
 
 func TestCachedListBudgetsAndRevision(t *testing.T) {

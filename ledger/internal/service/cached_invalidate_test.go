@@ -330,7 +330,7 @@ func TestCachedRevisionReadErrorServesFromInner(t *testing.T) {
 	m := newFakeMetrics()
 	stk := seededStack(t)
 	inner := &countingService{Service: stk.svc}
-	s := NewCached(inner, fc, failingGetRevisions{RevisionRepository: stk.revs, err: errors.New("pg down")}, WithMetrics(m))
+	s := newCachedBudgets(inner, fc, failingGetRevisions{RevisionRepository: stk.revs, err: errors.New("pg down")}, WithMetrics(m))
 	ctx := context.Background()
 
 	report, err := s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
@@ -352,7 +352,7 @@ func TestCachedRevisionReadCanceledIsNotCountedAsError(t *testing.T) {
 	captureLog(t)
 	m := newFakeMetrics()
 	stk := seededStack(t)
-	s := NewCached(stk.svc, newFakeCache(), failingGetRevisions{RevisionRepository: stk.revs, err: context.Canceled}, WithMetrics(m))
+	s := newCachedBudgets(stk.svc, newFakeCache(), failingGetRevisions{RevisionRepository: stk.revs, err: context.Canceled}, WithMetrics(m))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, _ = s.GetReportSummary(ctx, testUser, day(10, 1), day(10, 10))
@@ -369,7 +369,7 @@ func TestCachedBumpFailureIsCountedAndReturned(t *testing.T) {
 	svc := New(st.Repos(), failingTx{st: st, err: boom}) // Revisions вне транзакции рабочий, падает только Bump внутри неё
 	m := newFakeMetrics()
 	fc := newFakeCache()
-	s := NewCached(svc, fc, st.Repos().Revisions, WithMetrics(m))
+	s := newCachedBudgets(svc, fc, st.Repos().Revisions, WithMetrics(m))
 	ctx := context.Background()
 
 	err := s.SetBudget(ctx, testUser, domain.Budget{Category: "food", Limit: 100})
@@ -430,12 +430,12 @@ func TestCachedBumpCanceledByClientIsNotInvalidationError(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			m := newFakeMetrics()
 			svc := New(st.Repos(), cancelBumpTx{st: st, cancel: cancel, err: boom})
-			return NewCached(svc, newFakeCache(), st.Repos().Revisions, WithMetrics(m)), ctx, m
+			return newCachedBudgets(svc, newFakeCache(), st.Repos().Revisions, WithMetrics(m)), ctx, m
 		}},
 		{"deadline exceeded in error chain", func(t *testing.T, st *memory.Store) (Service, context.Context, *fakeMetrics) {
 			m := newFakeMetrics()
 			svc := New(st.Repos(), failingTx{st: st, err: fmt.Errorf("wait for row lock: %w", context.DeadlineExceeded)})
-			return NewCached(svc, newFakeCache(), st.Repos().Revisions, WithMetrics(m)), context.Background(), m
+			return newCachedBudgets(svc, newFakeCache(), st.Repos().Revisions, WithMetrics(m)), context.Background(), m
 		}},
 	}
 	for _, tt := range tests {
@@ -473,7 +473,7 @@ func TestCachedClientCancelIsNotCacheError(t *testing.T) {
 	assert.Equal(t, 1, m.write(CacheReport, WriteBypass))
 	assert.Zero(t, m.write(CacheReport, WriteError))
 	assert.Zero(t, m.read(CacheReport, ReadError))
-	assert.False(t, s.(*cached).paused(), "пауза не открывалась")
+	assert.Zero(t, s.(*cached).pausedUntil.Load(), "пауза не открывалась")
 }
 
 // TestCachedInterruptedImportRevisionMatchesAccepted: импорт, прерванный отменой после K принятых строк, поднял ревизию
@@ -486,7 +486,7 @@ func TestCachedInterruptedImportRevisionMatchesAccepted(t *testing.T) {
 	svc := New(st.Repos(), &cancelAfterAddsTx{st: st, after: 2, cancel: cancel})
 	fc := newFakeCache()
 	m := newFakeMetrics()
-	s := NewCached(svc, fc, st.Repos().Revisions, WithMetrics(m))
+	s := newCachedBudgets(svc, fc, st.Repos().Revisions, WithMetrics(m))
 	bg := context.Background()
 
 	before, err := s.GetReportSummary(bg, testUser, day(10, 1), day(10, 31))
@@ -597,7 +597,7 @@ func TestCachedReportFastWhenCacheHangs(t *testing.T) {
 	hc := &hangingGetCache{}
 	m := newFakeMetrics()
 	sp := newSpy()
-	s := NewCached(sp.service(), hc, sp.store.Repos().Revisions, WithMetrics(m))
+	s := newCachedBudgets(sp.service(), hc, sp.store.Repos().Revisions, WithMetrics(m))
 	ctx := context.Background()
 
 	start := time.Now()
@@ -624,7 +624,7 @@ func TestCachedWithDeadRedisIsFast(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 	mr.Close()
 	sp := newSpy()
-	svc := NewCached(sp.service(), c, sp.store.Repos().Revisions)
+	svc := newCachedBudgets(sp.service(), c, sp.store.Repos().Revisions)
 	ctx := context.Background()
 
 	start := time.Now()
@@ -643,7 +643,7 @@ func TestCachedCorruptValueIsOverwritten(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 	m := newFakeMetrics()
 	sp := newSpy()
-	svc := NewCached(sp.service(), c, sp.store.Repos().Revisions, WithMetrics(m))
+	svc := newCachedBudgets(sp.service(), c, sp.store.Repos().Revisions, WithMetrics(m))
 	ctx := context.Background()
 	from, to := day(10, 1), day(10, 31)
 	key := reportKey(testUser, 0, from, to)
