@@ -710,7 +710,10 @@ cd ledger  && go test ./... -coverprofile=cover.out && go tool cover -func=cover
 cd gateway && go test ./... -coverprofile=cover.out && go tool cover -html=cover.out -o cover.html
 ```
 
-`cover.out` и `cover.html` - в `.gitignore`. Покрытие по пакетам (`go test -cover`; ledger и auth - с тестовыми базами PostgreSQL, ledger - ещё и с тестовым Redis; значения ledger обновлены после доработки кеша):
+Профили `cover.out` лежат в репозитории: общий по всем модулям - [cover.out](cover.out) (68.2% операторов), по модулям - [ledger](ledger/cover.out) (67.7%), [auth](auth/cover.out) (52.0%),
+[gateway](gateway/cover.out) (91.6%), [hw1](hw1/cover.out) (90.0%). Они сняты с тестовыми PostgreSQL и Redis; `make cover` их перезаписывает, `cover.html` - в `.gitignore`.
+
+Покрытие по пакетам (`go test -cover`; ledger и auth - с тестовыми базами PostgreSQL, ledger - ещё и с тестовым Redis; значения ledger обновлены после доработки кеша):
 
 | Пакет | Покрытие |
 |-------|----------|
@@ -718,20 +721,20 @@ cd gateway && go test ./... -coverprofile=cover.out && go tool cover -html=cover
 | `ledger/ledgertest` | 100.0% |
 | `ledger/internal/loglevel`, `ledger/internal/metrics` | 100.0% |
 | `ledger/internal/repository/memory` | 99.1% |
-| `ledger/internal/service` | 98.6% |
+| `ledger/internal/service` | 97.2% |
 | `ledger/ledgerclient` | 96.5% |
 | `ledger/internal/grpcserver` | 96.5% |
-| `ledger/internal/cache` | 96.8% |
+| `ledger/internal/cache` | 97.5% |
 | `ledger/internal/domain` | 93.9% |
 | `ledger/cmd/healthcheck` | 92.0% |
-| `ledger/internal/app` | 92.2% |
+| `ledger/internal/app` | 92.6% |
 | `ledger/internal/repository/pg` | 91.6% |
 | `ledger/internal/grpcconv` | 90.4% |
 | `ledger/cmd/ledger` | 77.9% |
 | `auth/internal/{domain,grpcserver,repository/memory,repository/pg}` | 100.0% |
 | `auth/internal/service` | 93.6% |
 | `auth/token` | 95.0% |
-| `gateway/internal/api` | 98.2% |
+| `gateway/internal/api` | 98.3% |
 | `gateway` (main, сборка обработчика) | 55.8% |
 | `hw1` | 90.0% |
 
@@ -776,7 +779,7 @@ Google-таблица с Apps Script - клиент API (UI проекта): в�
 | 2 | **Базовое API.** POST/GET `/api/budgets` и POST/GET `/api/transactions` с валидацией и единым JSON-форматом ошибок; корректные коды (201, 400, 500) | `gateway/internal/api` (handlers, DTO, `respond.go`), валидация в `ledger/internal/domain`; ошибки везде `{"error":"..."}` | cURL из [gateway/README.md](gateway/README.md#примеры-curl); `POST /api/transactions` с `"amount":-1` - 400 `amount must be positive`; `cd gateway && go test ./...` |
 | 3 | **PostgreSQL + миграции.** Схема миграциями Goose, данные реально в БД, upsert бюджета по категории, данные переживают перезапуск | [ledger/migrations](ledger/migrations) и [auth/migrations](auth/migrations) (goose, встроены в бинари, `-migrate` при старте; `make migrate-up`/`migrate-down`), `ledger/internal/repository/pg` (`ON CONFLICT (user_id, category)`) | `docker compose down && docker compose up -d` - данные в томе `pgdata` на месте; повторный `POST /api/budgets` меняет лимит, а не создаёт строку; `docker compose exec db psql -U postgres cashapp -c 'select * from budgets'` |
 | 4 | **Бизнес-правило, отчёт и CSV-экспорт.** Превышение лимита - транзакция отклоняется (конфликтный код, запись не создаётся); `GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`; простой экспорт в CSV | правило бюджета в `ledger/internal/service` (проверка и вставка под `FOR UPDATE`, [помесячный лимит](#помесячный-бюджет)); отчёт с `total`, `budget`, `percent_of_budget`; `GET /api/transactions/export.csv` | `POST /api/transactions` сверх лимита - 409 `budget exceeded`, в `GET /api/transactions` записи нет; `curl "localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30" -H "Authorization: Bearer $TOKEN"`; `curl -o transactions.csv localhost:8080/api/transactions/export.csv -H "Authorization: Bearer $TOKEN"` |
-| 5 | **Тестирование.** Table-driven unit-тесты домена и базовые HTTP-тесты хендлеров; тесты зелёные, сформирован `cover.out` | табличные тесты на testify во всех модулях, интеграционные с PostgreSQL, bufconn, контрактные; [Тесты и покрытие](#тесты-и-покрытие), таблица покрытия | `make test`, `make cover` (создаёт `cover.out` в каждом модуле и в корне), `go test -race ./...` в docker |
+| 5 | **Тестирование.** Table-driven unit-тесты домена и базовые HTTP-тесты хендлеров; тесты зелёные, сформирован `cover.out` | табличные тесты на testify во всех модулях, интеграционные с PostgreSQL, bufconn, контрактные; [Тесты и покрытие](#тесты-и-покрытие), таблица покрытия | `make test`, [cover.out](cover.out) в корне и в каждом модуле, `make cover` создаёт их заново, `go test -race ./...` в docker |
 | 6 | **Redis-кеш отчёта.** В Ledger кешируется результат отчёта по периоду с TTL; демонстрируется cache hit/miss (повторный вызов/логи) | `ledger/internal/service/cached.go`, `ledger/internal/cache` ([раздел Redis](#redis-экзамен-нереляционные-базы-данных)): ключ `report:summary:<user>:r<ревизия>:<from>:<to>`, TTL 30 секунд, сброс записью через ревизию пользователя (без `SCAN`), метрики hit/miss/error | дважды `GET /api/reports/summary` с теми же датами, затем `curl 127.0.0.1:9090/metrics \| grep ledger_cache` (miss и hit растут на 1 за первый и второй запрос) или, при `LEDGER_LOG_LEVEL=debug`, `docker compose logs ledger \| grep cache` |
 | 7 | **gRPC-разделение.** Ledger - отдельный процесс (gRPC-сервер), Gateway - gRPC-клиент; все HTTP-эндпоинты проксируются в Ledger; корректный маппинг gRPC-ошибок в HTTP; ledger в compose | [proto/ledger/v1/ledger.proto](proto/ledger/v1/ledger.proto), `ledger/internal/grpcserver`, `ledger/cmd/ledger`, `ledger/ledgerclient` (контрактный тест), `gateway/main.go`, `gateway/internal/api/respond.go` (400/409/503/504/500), сервис `ledger` в compose; [раздел gRPC](#grpc) | `docker compose ps` (ledger healthy), `grpcurl -plaintext localhost:50051 list`; `docker compose stop ledger` - 503 `ledger service unavailable` и `/ready` 503 |
 | 8 | **JWT.** Минимальный поток получения токена и middleware проверки в Gateway; защищены прикладные эндпоинты; секреты и настройки из env; в README пример вызова защищённого API | auth (`/api/auth/register`, `/api/auth/login`, bcrypt, JWT HS256), `gateway/internal/api/jwt.go` (`RequireJWT`), `JWT_SECRET` только из env (обязателен, от 32 байт), `.env` в `.gitignore` и `.dockerignore`; пример с `Authorization: Bearer $TOKEN` - в [быстром старте](#быстрый-старт-docker-compose) | `curl -i localhost:8080/api/transactions` - 401 `missing or invalid token`; с токеном - 200 |
